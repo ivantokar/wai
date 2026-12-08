@@ -8,4 +8,7 @@ Wai is a proposed local-first, terminal-native Agent Change Inspector for unders
 
 Specification stage. No implementation is available yet.
 
-- [Product and system specification](SPEC.md) — initial draft, v0.1.
+- [Product vision and specification index](https://github.com/ivantokar/wai/issues/1)
+- [All specification issues](https://github.com/ivantokar/wai/issues)
+
+GitHub Issues are the source of truth for the project specification.
