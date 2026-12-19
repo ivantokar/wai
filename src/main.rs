@@ -28,6 +28,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Interactive view of changes and their evidence
+    Tui,
     /// Show the recorded sessions (prompts and edit actions) for the current checkout
     Sessions,
     /// Import existing local agent history for registered checkouts (idempotent, incremental)
@@ -47,6 +49,35 @@ fn open_scope(cwd: &std::path::Path) -> Result<(storage::Store, String, PathBuf)
     let mut store = storage::Store::open(&storage::data_root()?)?;
     let reg = store.register(&loc, false).map_err(|_| wai::Error::Invalid(format!("{} is not registered; run `wai register --yes`", loc.toplevel.display())))?;
     Ok((store, reg.worktree_id, loc.toplevel))
+}
+
+fn run_tui(mut app: wai::tui::App) -> Result<()> {
+    use crossterm::event::{self, Event, KeyCode};
+    use wai::tui::Key;
+    let mut term = ratatui::init();
+    let res = loop {
+        if let Err(e) = term.draw(|f| app.draw(f)) {
+            break Err(wai::Error::Io(e));
+        }
+        match event::read() {
+            Ok(Event::Key(k)) if k.kind == event::KeyEventKind::Press => {
+                let key = match k.code {
+                    KeyCode::Char('q') | KeyCode::Esc => Key::Quit,
+                    KeyCode::Char('j') | KeyCode::Down => Key::Down,
+                    KeyCode::Char('k') | KeyCode::Up => Key::Up,
+                    KeyCode::Char('?') => Key::Help,
+                    _ => Key::Other,
+                };
+                if app.handle(key) {
+                    break Ok(());
+                }
+            }
+            Ok(_) => {}
+            Err(e) => break Err(wai::Error::Io(e)),
+        }
+    };
+    ratatui::restore();
+    res
 }
 
 fn run() -> Result<()> {
@@ -80,6 +111,11 @@ fn run() -> Result<()> {
             } else {
                 print!("{}", render::changes(&c));
             }
+        }
+        Cmd::Tui => {
+            let (store, wt, top) = open_scope(&cwd)?;
+            let cmp = provenance::inspect(&store, &wt, &top)?;
+            run_tui(wai::tui::App::new(cmp))?;
         }
         Cmd::Sessions => {
             let (store, wt, _) = open_scope(&cwd)?;

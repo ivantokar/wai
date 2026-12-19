@@ -2,13 +2,23 @@
 
 **See why the code changed.**
 
-Wai is a proposed local-first, terminal-native Agent Change Inspector for understanding, tracing, and verifying changes made by coding agents.
+Wai is a local-first, terminal-native Agent Change Inspector for understanding, tracing, and verifying changes made by coding agents.
 
 ## Project status
 
-Specification stage. No implementation is available yet.
+Early implementation (pre-release). The specification lives in GitHub Issues, which are the source of truth:
 
 - [Product vision and specification index](https://github.com/ivantokar/wai/issues/1)
-- [All specification issues](https://github.com/ivantokar/wai/issues)
+- [Roadmap and audit](https://github.com/ivantokar/wai/issues/11)
+- [All issues](https://github.com/ivantokar/wai/issues)
 
-GitHub Issues are the source of truth for the project specification.
+Implemented so far (milestones M1.1–M1.4): checkout registration, incremental import of Codex and Claude Code history, contextual Git diff with evidence-qualified claims, plain CLI and a small TUI. No hooks, project groups, search or replay yet. Attribution is never claimed as observed: exact matches with a provider-reported patch are reported as *inferred*.
+
+```sh
+cargo build --release
+wai register --yes      # explicit, per checkout
+wai import              # reads ~/.codex and ~/.claude history for registered checkouts only
+wai changes             # or: wai tui, wai sessions, wai changes --json
+```
+
+Research evidence behind the design: `research/`. Frozen minimal contract: `docs/contract/`.

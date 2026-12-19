@@ -6,6 +6,7 @@ pub mod ingest;
 pub mod provenance;
 pub mod render;
 pub mod storage;
+pub mod tui;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
