@@ -1,0 +1,309 @@
+//! SQLite store: one private per-user database (issue #5). Minimal M1.1 schema only.
+use crate::git::RepoLocation;
+use crate::{identity, Error, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::{Path, PathBuf};
+
+const MIGRATIONS: &[(i64, &str)] = &[(
+    1,
+    "
+    CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        common_dir BLOB NOT NULL UNIQUE,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+    );
+    CREATE TABLE worktrees (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        toplevel BLOB NOT NULL UNIQUE,
+        authorization_generation INTEGER NOT NULL DEFAULT 1,
+        collect_history INTEGER NOT NULL DEFAULT 1,
+        paused INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE source_streams (
+        id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        locator BLOB NOT NULL,
+        generation TEXT NOT NULL,
+        UNIQUE (provider, locator, generation)
+    );
+    CREATE TABLE source_records (
+        key TEXT PRIMARY KEY,
+        stream_id TEXT NOT NULL REFERENCES source_streams(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL,
+        byte_offset INTEGER,
+        worktree_id TEXT REFERENCES worktrees(id) ON DELETE CASCADE,
+        UNIQUE (stream_id, ordinal)
+    );
+    CREATE TABLE artifacts (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        availability TEXT NOT NULL,
+        representation TEXT NOT NULL,
+        byte_length INTEGER,
+        content_digest TEXT,
+        content BLOB,
+        worktree_id TEXT REFERENCES worktrees(id) ON DELETE CASCADE
+    );
+    CREATE TABLE events (
+        key TEXT PRIMARY KEY,
+        record_key TEXT NOT NULL REFERENCES source_records(key) ON DELETE CASCADE,
+        extraction_key TEXT,
+        revision INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        occurred_at TEXT,
+        observed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+        payload TEXT NOT NULL CHECK (json_valid(payload))
+    );
+    CREATE INDEX events_record ON events(record_key);
+    CREATE TABLE source_checkpoints (
+        stream_id TEXT PRIMARY KEY REFERENCES source_streams(id) ON DELETE CASCADE,
+        committed_ordinal INTEGER NOT NULL,
+        byte_offset INTEGER NOT NULL,
+        anchor TEXT NOT NULL
+    );
+    ",
+)];
+
+pub struct Store {
+    conn: Connection,
+}
+
+/// Default private data root; `WAI_DATA_ROOT` overrides (tests, portability).
+pub fn data_root() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("WAI_DATA_ROOT") {
+        return Ok(PathBuf::from(p));
+    }
+    let home = std::env::var_os("HOME").ok_or_else(|| Error::Invalid("HOME is not set".into()))?;
+    let home = PathBuf::from(home);
+    Ok(if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Wai")
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"))
+            .join("wai")
+    })
+}
+
+#[cfg(unix)]
+fn private_dir(p: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p)?;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+#[cfg(not(unix))]
+fn private_dir(p: &Path) -> Result<()> {
+    Ok(std::fs::create_dir_all(p)?)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registration {
+    pub project_id: String,
+    pub worktree_id: String,
+    pub newly_registered: bool,
+}
+
+#[cfg(unix)]
+fn path_bytes(p: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    p.as_os_str().as_bytes().to_vec()
+}
+#[cfg(not(unix))]
+fn path_bytes(p: &Path) -> Vec<u8> {
+    p.to_string_lossy().into_owned().into_bytes()
+}
+
+impl Store {
+    pub fn open(root: &Path) -> Result<Store> {
+        private_dir(root)?;
+        let conn = Connection::open(root.join("wai.sqlite3"))?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Store> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Store> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_millis(2000))?;
+        let mut s = Store { conn };
+        s.migrate()?;
+        Ok(s)
+    }
+
+    fn migrate(&mut self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')));",
+        )?;
+        let current: i64 = self.conn.query_row("SELECT COALESCE(MAX(version),0) FROM schema_migrations", [], |r| r.get(0))?;
+        let newest = MIGRATIONS.last().map_or(0, |m| m.0);
+        if current > newest {
+            return Err(Error::Invalid(format!("database schema {current} is newer than this build ({newest})")));
+        }
+        for (v, sql) in MIGRATIONS.iter().filter(|m| m.0 > current) {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.execute("INSERT INTO schema_migrations(version) VALUES (?1)", [v])?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COALESCE(MAX(version),0) FROM schema_migrations", [], |r| r.get(0))?)
+    }
+
+    /// Register a checkout. Requires explicit confirmation; nothing is persisted otherwise.
+    pub fn register(&mut self, loc: &RepoLocation, confirmed: bool) -> Result<Registration> {
+        let common = path_bytes(&loc.common_dir);
+        let top = path_bytes(&loc.toplevel);
+        let tx = self.conn.transaction()?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT p.id, w.id FROM worktrees w JOIN projects p ON p.id = w.project_id WHERE w.toplevel = ?1",
+                [&top],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((project_id, worktree_id)) = existing {
+            return Ok(Registration { project_id, worktree_id, newly_registered: false });
+        }
+        if !confirmed {
+            return Err(Error::Invalid("registration requires explicit confirmation".into()));
+        }
+        let project_id: String = match tx
+            .query_row("SELECT id FROM projects WHERE common_dir = ?1", [&common], |r| r.get(0))
+            .optional()?
+        {
+            Some(id) => id,
+            None => {
+                let id = uuid::Uuid::new_v4().to_string();
+                tx.execute("INSERT INTO projects(id, common_dir) VALUES (?1, ?2)", params![id, common])?;
+                id
+            }
+        };
+        let worktree_id = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO worktrees(id, project_id, toplevel) VALUES (?1, ?2, ?3)",
+            params![worktree_id, project_id, top],
+        )?;
+        tx.commit()?;
+        Ok(Registration { project_id, worktree_id, newly_registered: true })
+    }
+
+    pub fn list_worktrees(&self) -> Result<Vec<(String, String, Vec<u8>)>> {
+        let mut st = self.conn.prepare("SELECT id, project_id, toplevel FROM worktrees ORDER BY rowid")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn get_or_create_stream(&mut self, provider: &str, locator: &Path, generation: &str) -> Result<String> {
+        let loc = path_bytes(locator);
+        if let Some(id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM source_streams WHERE provider=?1 AND locator=?2 AND generation=?3",
+                params![provider, loc, generation],
+                |r| r.get(0),
+            )
+            .optional()?
+        {
+            return Ok(id);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.conn.execute(
+            "INSERT INTO source_streams(id, provider, locator, generation) VALUES (?1,?2,?3,?4)",
+            params![id, provider, loc, generation],
+        )?;
+        Ok(id)
+    }
+
+    /// Idempotently ingest one record with its events and advance the checkpoint in ONE transaction.
+    pub fn ingest_record(&mut self, rec: &RecordInput<'_>) -> Result<IngestOutcome> {
+        let tx = self.conn.transaction()?;
+        let rkey = identity::source_record_key(rec.stream_id, rec.generation, rec.ordinal, rec.locator_kind);
+        let record_new = tx.execute(
+            "INSERT INTO source_records(key, stream_id, ordinal, byte_offset, worktree_id) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(key) DO NOTHING",
+            params![rkey, rec.stream_id, rec.ordinal as i64, rec.byte_offset as i64, rec.worktree_id],
+        )? == 1;
+        let mut out = IngestOutcome { record_new, ..Default::default() };
+        for ev in &rec.events {
+            let ekey = identity::event_key(&rkey, ev.extraction_key, ev.revision);
+            let n = tx.execute(
+                "INSERT INTO events(key, record_key, extraction_key, revision, kind, occurred_at, payload) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(key) DO NOTHING",
+                params![ekey, rkey, ev.extraction_key, ev.revision as i64, ev.kind, ev.occurred_at, ev.payload],
+            )?;
+            out.events_new += n;
+            out.events_seen += 1;
+        }
+        tx.execute(
+            "INSERT INTO source_checkpoints(stream_id, committed_ordinal, byte_offset, anchor) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(stream_id) DO UPDATE SET committed_ordinal=MAX(committed_ordinal, excluded.committed_ordinal),
+               byte_offset=excluded.byte_offset, anchor=excluded.anchor
+             WHERE excluded.committed_ordinal >= committed_ordinal",
+            params![rec.stream_id, rec.ordinal as i64, rec.next_offset as i64, rec.anchor],
+        )?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn checkpoint(&self, stream_id: &str) -> Result<Option<(u64, u64, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT committed_ordinal, byte_offset, anchor FROM source_checkpoints WHERE stream_id=?1",
+                [stream_id],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn count(&self, table: &str) -> Result<i64> {
+        const TABLES: &[&str] = &["projects", "worktrees", "source_streams", "source_records", "events", "artifacts"];
+        if !TABLES.contains(&table) {
+            return Err(Error::Invalid(format!("unknown table {table}")));
+        }
+        Ok(self.conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?)
+    }
+
+    /// Remove all collected content for a worktree (cascades records/events/artifacts) and bump its authorization generation.
+    pub fn clear_worktree(&mut self, worktree_id: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM source_records WHERE worktree_id=?1", [worktree_id])?;
+        tx.execute("DELETE FROM artifacts WHERE worktree_id=?1", [worktree_id])?;
+        tx.execute("UPDATE worktrees SET authorization_generation = authorization_generation + 1 WHERE id=?1", [worktree_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+pub struct EventInput<'a> {
+    pub extraction_key: Option<&'a str>,
+    pub revision: u64,
+    pub kind: &'a str,
+    pub occurred_at: Option<&'a str>,
+    pub payload: &'a str,
+}
+
+pub struct RecordInput<'a> {
+    pub stream_id: &'a str,
+    pub generation: &'a str,
+    pub ordinal: u64,
+    pub locator_kind: &'a str,
+    pub byte_offset: u64,
+    pub next_offset: u64,
+    pub anchor: &'a str,
+    pub worktree_id: Option<&'a str>,
+    pub events: Vec<EventInput<'a>>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct IngestOutcome {
+    pub record_new: bool,
+    pub events_new: usize,
+    pub events_seen: usize,
+}

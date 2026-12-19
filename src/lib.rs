@@ -1,0 +1,17 @@
+//! Wai core library. Binary is the composition root (`main.rs`).
+pub mod git;
+pub mod identity;
+pub mod storage;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("storage: {0}")]
+    Storage(#[from] rusqlite::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("git: {0}")]
+    Git(String),
+    #[error("{0}")]
+    Invalid(String),
+}
+pub type Result<T> = std::result::Result<T, Error>;
