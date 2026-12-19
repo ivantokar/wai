@@ -8,14 +8,20 @@ pub fn safe(s: &str) -> String {
     s.chars().map(|c| if c.is_control() && c != '\n' && c != '\t' { '\u{fffd}' } else { c }).collect()
 }
 
+/// Single-line fields (paths, ids, commands): ALL control characters, including newline and tab,
+/// are replaced so recorded data can never forge additional output lines.
+pub fn inline(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
+}
+
 fn claim_line(out: &mut String, indent: &str, c: &Claim) {
     let _ = writeln!(out, "{indent}{} [{}; {}] {}", c.claim, c.status, c.rule, c.reasons.join(", "));
     for r in &c.evidence {
-        let _ = writeln!(out, "{indent}    source: {} {} ({})", r.provider, r.kind, safe(&r.native_id));
+        let _ = writeln!(out, "{indent}    source: {} {} ({})", r.provider, r.kind, inline(&r.native_id));
     }
     if let Some(p) = &c.prompt {
         let first = p.lines().next().unwrap_or("");
-        let _ = writeln!(out, "{indent}    prompt: {}", safe(first));
+        let _ = writeln!(out, "{indent}    prompt: {}", inline(first));
     }
 }
 
@@ -37,13 +43,13 @@ pub fn changes(c: &Comparison) -> String {
         file(&mut out, f);
     }
     for a in &c.attempts {
-        let _ = writeln!(out, "attempt (no effect): {} on {} -> {}", a.reference.provider, safe(&a.path), a.outcome);
+        let _ = writeln!(out, "attempt (no effect): {} on {} -> {}", a.reference.provider, inline(&a.path), a.outcome);
     }
     out
 }
 
 fn file(out: &mut String, f: &FileReport) {
-    let _ = writeln!(out, "{} ({})", safe(&f.path), side(f.side));
+    let _ = writeln!(out, "{} ({})", inline(&f.path), side(f.side));
     if let Some(u) = f.unsupported {
         let _ = writeln!(out, "  unsupported: {u}");
     }
@@ -70,10 +76,10 @@ pub fn sessions(events: &[EventRow]) -> String {
             let _ = writeln!(out, "stream {}", &stream[..8]);
         }
         let line = match e.kind.as_str() {
-            "message.user" => format!("prompt: {}", safe(e.payload["text"].as_str().unwrap_or("").lines().next().unwrap_or(""))),
+            "message.user" => format!("prompt: {}", inline(e.payload["text"].as_str().unwrap_or("").lines().next().unwrap_or(""))),
             "file.edit.requested" => format!("edit requested: {}", e.payload["targets"].as_array().map_or("unknown targets".into(), |t| t.iter().filter_map(|x| x["rel_path"].as_str().or(x["path"].as_str())).collect::<Vec<_>>().join(", "))),
             "file.edit.completed" => "edit result reported".to_string(),
-            "command.completed" => format!("command exit {}: {}", e.payload["exit_code"], safe(e.payload["command"].as_str().unwrap_or(""))),
+            "command.completed" => format!("command exit {}: {}", e.payload["exit_code"], inline(e.payload["command"].as_str().unwrap_or(""))),
             "tool.completed" if e.payload["outcome"] == "denied" || e.payload["outcome"] == "failed" => format!("tool {}", e.payload["outcome"].as_str().unwrap_or("")),
             _ => continue,
         };

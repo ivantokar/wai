@@ -1,6 +1,6 @@
 //! Minimal Ratatui interface: changes list on the left, evidence detail on the right.
 use crate::provenance::{Comparison, FileReport, HunkReport};
-use crate::render::safe;
+use crate::render::inline as safe;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Text};

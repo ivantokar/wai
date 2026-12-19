@@ -251,7 +251,7 @@ fn run() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&v).map_err(|e| wai::Error::Invalid(e.to_string()))?);
             } else {
                 for (top, c) in &all {
-                    println!("== {} ==", render::safe(&top.to_string_lossy()));
+                    println!("== {} ==", render::inline(&top.to_string_lossy()));
                     print!("{}", render::changes(c));
                 }
             }
