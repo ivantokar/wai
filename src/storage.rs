@@ -191,6 +191,15 @@ impl Store {
         Ok(())
     }
 
+    /// Cap the database file size (also used to simulate a full disk in tests). When the cap is
+    /// reached, writes fail with a storage error and nothing already committed is touched.
+    pub fn set_size_limit_bytes(&self, bytes: u64) -> Result<()> {
+        let page: i64 = self.conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let pages = (bytes as i64 / page).max(1);
+        self.conn.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(()))?;
+        Ok(())
+    }
+
     pub fn schema_version(&self) -> Result<i64> {
         Ok(self.conn.query_row("SELECT COALESCE(MAX(version),0) FROM schema_migrations", [], |r| r.get(0))?)
     }

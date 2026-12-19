@@ -151,3 +151,112 @@ fn ac15_rotation_to_a_larger_different_file_starts_a_new_generation() {
     let all: String = s.event_rows(None).unwrap().into_iter().map(|r| r.2).collect();
     assert!(all.contains("first file one") && all.contains("second file three"), "earlier observations are preserved, not overwritten");
 }
+
+fn git_ok(dir: &std::path::Path, args: &[&str]) {
+    assert!(Command::new("git").current_dir(dir).args(args).status().unwrap().success(), "{args:?}");
+}
+
+#[test]
+fn ac17_clean_filters_are_neutralized_and_the_test_is_not_vacuous() {
+    let (_g, top) = repo();
+    let marker_dir = tempfile::tempdir().unwrap();
+    let marker = marker_dir.path().join("clean-ran");
+    fs::write(top.join("a.dat"), "one\n").unwrap();
+    fs::write(top.join(".gitattributes"), "*.dat filter=evil\n").unwrap();
+    git_ok(&top, &["add", "-A"]);
+    git_ok(&top, &["commit", "-qm", "dat"]);
+    git_ok(&top, &["config", "filter.evil.clean", &format!("sh -c 'touch {}; cat' --", marker.display())]);
+    git_ok(&top, &["config", "filter.evil.smudge", &format!("sh -c 'touch {}; cat' --", marker.display())]);
+    fs::write(top.join("a.dat"), "two\n").unwrap();
+    // validity: plain Git really executes the filter in this setup
+    git_ok(&top, &["status", "--short"]);
+    assert!(marker.exists(), "precondition: plain git must run the clean filter, otherwise this test proves nothing");
+    fs::remove_file(&marker).unwrap();
+    // our adapter must not
+    git::run(&top, &["status", "--porcelain=v2", "-z"]).unwrap();
+    git::run(&top, &["diff", "--no-ext-diff", "--no-textconv"]).unwrap();
+    assert!(!marker.exists(), "clean/smudge filter was executed by the Git adapter");
+    // and the change is still reported
+    let out = git::run(&top, &["diff", "--no-ext-diff", "--no-textconv", "-U0"]).unwrap();
+    assert!(String::from_utf8_lossy(&out).contains("+two"));
+}
+
+#[test]
+fn ac17_hostile_global_config_is_ignored_by_the_adapter() {
+    let (_g, top) = repo();
+    let h = tempfile::tempdir().unwrap();
+    let marker = h.path().join("global-ran");
+    let cfg = h.path().join("gitconfig");
+    fs::write(&cfg, format!("[core]\n\tfsmonitor = sh -c 'touch {} && echo' --\n", marker.display())).unwrap();
+    fs::write(top.join("f"), "changed\n").unwrap();
+    let env = |c: &mut Command| {
+        c.env("GIT_CONFIG_GLOBAL", &cfg).env("HOME", h.path()).env_remove("GIT_CONFIG_NOSYSTEM");
+    };
+    // validity: with this global config, plain Git (not our adapter) does run the helper
+    let mut plain = Command::new("git");
+    plain.current_dir(&top).args(["status", "--short"]);
+    env(&mut plain);
+    assert!(plain.output().unwrap().status.success());
+    assert!(marker.exists(), "precondition: plain git must run the global fsmonitor, otherwise this test proves nothing");
+    fs::remove_file(&marker).unwrap();
+    // the product binary, run with the same hostile environment, must not
+    let data = tempfile::tempdir().unwrap();
+    for args in [&["register", "--yes"][..], &["changes"]] {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_wai"));
+        c.env("WAI_DATA_ROOT", data.path().join("d")).arg("-C").arg(&top).args(args);
+        env(&mut c);
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert!(!marker.exists(), "global core.fsmonitor was executed by wai");
+}
+
+#[test]
+fn ac21_full_database_fails_loudly_keeps_committed_data_and_resumes_completely() {
+    let (_g, top) = repo();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("d");
+    let mut s = Store::open(&root).unwrap();
+    s.register(&git::locate(&top).unwrap(), true).unwrap();
+    let f = dir.path().join("big.jsonl");
+    let mut text = String::new();
+    for i in 0..3000 {
+        text.push_str(&format!("{{\"type\":\"user\",\"cwd\":{:?},\"uuid\":\"u{i}\",\"sessionId\":\"s\",\"message\":{{\"role\":\"user\",\"content\":\"prompt {i} {}\"}}}}\n", top, "x".repeat(200)));
+    }
+    fs::write(&f, &text).unwrap();
+    let used = fs::metadata(root.join("wai.sqlite3")).unwrap().len();
+    s.set_size_limit_bytes(used + 300_000).unwrap(); // far too small for 3000 records
+    let r = import_file(&mut s, Provider::Claude, &f);
+    assert!(r.is_err(), "a full database must be an explicit error, never a silent partial success");
+    let committed = s.count("events").unwrap();
+    assert!(committed > 0 && committed < 3000, "partial progress is committed record by record ({committed})");
+    // lifting the cap and re-running completes the import exactly
+    s.set_size_limit_bytes(1 << 40).unwrap();
+    let r = import_file(&mut s, Provider::Claude, &f).unwrap();
+    assert!(r.records_seen > 0);
+    assert_eq!(s.count("events").unwrap(), 3000);
+    assert_eq!(s.count("source_records").unwrap(), 3000);
+}
+
+#[test]
+fn ac18_large_result_set_renders_quickly() {
+    use wai::provenance::{Block, Comparison, FileReport, HunkReport};
+    use wai::tui::{App, Key};
+    let files: Vec<FileReport> = (0..2000)
+        .map(|i| FileReport {
+            path: format!("src/f{i}.rs"),
+            side: Side::Unstaged,
+            hunks: (0..5).map(|h| HunkReport { block: Block { old_pos: h, removed: vec![], added: vec!["x".into()] }, claims: vec![], unknown: true }).collect(),
+            unsupported: None,
+            file_claims: vec![],
+        })
+        .collect();
+    let mut app = App::new(Comparison { id: "0".repeat(64), attempts: vec![], files });
+    let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let start = std::time::Instant::now();
+    for _ in 0..20 {
+        app.handle(Key::Down);
+        t.draw(|f| app.draw(f)).unwrap();
+    }
+    assert!(start.elapsed() < std::time::Duration::from_secs(3), "20 redraws of 12,000 rows took {:?}", start.elapsed());
+}

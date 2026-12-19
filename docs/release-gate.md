@@ -1,6 +1,6 @@
 # M3 release gate — status (not a release)
 
-Evidence is automated tests in `tests/` (run `cargo test`; last full run: 61 tests, 0 failed) unless noted. "Partial" means the criterion is met only in the stated respect. No supported-platform or performance claim is made; see "Open before release".
+Evidence is automated tests in `tests/` (run `cargo test`; last full run: see CI, 0 failed) unless noted. "Partial" means the criterion is met only in the stated respect. No supported-platform or performance claim is made; see "Open before release".
 
 | AC | Status | Evidence / gap |
 | --- | --- | --- |
@@ -15,16 +15,16 @@ Evidence is automated tests in `tests/` (run `cargo test`; last full run: 61 tes
 | 09 offline | pass | `m3_gate::ac09…` (no network/model dependency); CLI used offline throughout |
 | 10 untrusted logs | pass | `m3_gate::ac17/ac20`, `m1_4`; nothing recorded is ever executed |
 | 11 registration cancel/confirm | pass | `m1_1::registration_requires_confirmation…` |
-| 12 groups incl. new candidates | partial | groups, labels, independent comparisons, removal keeps history (`m2_2`); folder discovery of new candidates not implemented |
+| 12 groups incl. new candidates | pass | bounded folder discovery that registers nothing, explicit `--register --yes` for chosen candidates only, rejected selections change nothing, independent labeled comparisons, group removal keeps history (`m2_2`, `m3_groups`) |
 | 13 unknown repo / revoked scope | pass | `m2_3`, `m2_4` (scope check per call, generation on inbox rows) |
 | 14 hook+importer overlap, crash | pass | overlap/concurrency (`m2_3`); SIGKILL during a 6,000-record import, retry equals the uninterrupted result (`m3_crash`); crash around inbox ack relies on the same per-record transaction, not separately killed |
 | 15 malformed/growing/rotated/oversize/credentials | pass | growing, truncated, rotated to a larger different file (`m3_gate`), malformed, oversize, credentials; redaction is best-effort, not a guarantee |
 | 16 clear/remove | pass | `m2_4`; no derived caches/indexes exist yet (FTS is P1) |
-| 17 hostile config/filenames/transcripts | partial | repo-local hostile config (fsmonitor/external diff) and hostile names tested; clean/smudge filters, hostile global config, lazy fetch NOT proven (see `research/m0.2`) |
-| 18 TUI states | partial | empty/large/tiny terminal via in-memory backend; no interactive terminal-restore test, no 'large import' timing |
+| 17 hostile config/filenames/transcripts | pass (lazy fetch excluded) | fsmonitor/external diff, clean/smudge filters (validated non-vacuous: plain git runs them, the adapter does not), hostile global config, hostile filenames; lazy fetch/partial clones not tested and not claimed |
+| 18 TUI states | pass | empty/no-evidence/tiny/large (12,000 rows) states, and the real binary under a pty enters and leaves the alternate screen on `q` and Esc (`m3_gate`, `m3_pty`; pty test needs python3 and is skipped without it) |
 | 19 scope switching with async results | n/a | no async refresh exists yet; revisit when TUI project switching is added |
 | 20 plain/JSON redirected | pass | `m3_gate::ac20`; documented diagnostics via stderr |
-| 21 migration/storage failure/queue overflow | partial | newer-schema refusal, capture drop when store unavailable, inbox cap tested; disk-full not tested |
+| 21 migration/storage failure/queue overflow | pass | newer-schema refusal, capture drop when store unavailable, inbox cap, size-capped database fails loudly, keeps committed data and resumes to completion (`m3_gate`) |
 
 ## Known limitations (user-facing)
 
@@ -33,11 +33,17 @@ Evidence is automated tests in `tests/` (run `cargo test`; last full run: 61 tes
 - Redaction is pattern-based and best-effort.
 - No search, graph, verification trail, replay, editor integration (P1/P2).
 
-## Open before release (maintainer decisions or work not possible here)
+## Maintainer decisions (2026-12-19)
 
-- **License** — not chosen. No `LICENSE` file is added on purpose.
-- **Supported platform/provider matrix** — tests pass locally on macOS (arm64) and in CI on `macos-latest` and `ubuntu-latest` (GitHub-hosted runner images; exact OS/Git versions not pinned or recorded).
-- **Packaging/release artifacts**, dependency license/security review.
-- **Benchmarks** (import latency, hook latency/loss under load, memory, database size) — none measured; no performance claim.
-- **Real developer evaluation** of the product hypothesis (#1 §11) — not performed.
-- Per #11, unresolved failures of AC items marked partial must be accepted or fixed by the maintainer.
+- License: **MIT** (`LICENSE`, `Cargo.toml`).
+- Platforms: **macOS and Linux** (`docs/support-matrix.md`).
+- Partial acceptance criteria: to be finished (done above).
+- Benchmarks: **deferred**. No performance, memory or latency claim is made anywhere.
+
+## Still not done (explicitly deferred or out of reach, none is claimed)
+
+- Benchmarks (deferred by the maintainer).
+- Real developer evaluation of the product hypothesis (#1 §11): not performed; the maintainer did not address it separately.
+- Codex hook payload validation; Codex fork/subagent and Claude subagent sessions.
+- Lazy-fetch / partial-clone Git behavior.
+- Packaging and release artifacts, dependency license/security review. This is a pre-release (0.0.1) source tree; no release is published.

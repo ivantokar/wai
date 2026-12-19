@@ -22,3 +22,7 @@ wai changes             # or: wai tui, wai sessions, wai changes --json
 ```
 
 Research evidence behind the design: `research/`. Frozen minimal contract: `docs/contract/`.
+
+## License and support
+
+MIT, see `LICENSE`. Supported platforms and tested versions: `docs/support-matrix.md`. Release-gate status: `docs/release-gate.md`.

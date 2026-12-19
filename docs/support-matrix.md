@@ -1,0 +1,14 @@
+# Support matrix (maintainer decision: macOS and Linux)
+
+| Component | Supported | Tested with |
+| --- | --- | --- |
+| macOS | yes | local macOS (arm64); CI `macos-latest` |
+| Linux | yes | CI `ubuntu-latest` (x86_64) |
+| Windows | no | not attempted |
+| Git | required runtime prerequisite | 2.52.0 locally; CI runner default (version not pinned) |
+| Claude Code | history import; live hooks | 2.1.353 (history fixtures, hook payloads) |
+| Codex | history import only | 0.178.0 (history fixtures); hooks, fork and subagent sessions **not validated** |
+
+Support means "these combinations were exercised by the automated tests above". Other versions may work but are not claimed. Provider history formats are internal to those tools and can change; unknown record kinds are skipped and counted, never stored.
+
+Not measured (deferred by the maintainer): performance, memory, database size, hook latency under load.

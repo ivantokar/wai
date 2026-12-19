@@ -3,6 +3,7 @@ name = "wai"
 version = "0.0.1"
 edition = "2021"
 description = "See why the code changed: local-first agent change inspector"
+license = "MIT"
 publish = false
 
 [dependencies]

@@ -18,8 +18,16 @@ enum GroupCmd {
     Create { name: String },
     /// Delete the group only; repositories and history are kept
     Delete { name: String },
-    /// Add the (already registered) checkout in -C/cwd to the group
-    Add { name: String },
+    /// Add checkouts (default: the one in -C/cwd) to the group. Unregistered ones are rejected
+    /// unless --register --yes is given: group membership never registers anything implicitly.
+    Add {
+        name: String,
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        register: bool,
+        #[arg(long)]
+        yes: bool,
+    },
     Remove { name: String },
     List,
 }
@@ -92,6 +100,12 @@ enum Cmd {
     Remove {
         #[arg(long)]
         yes: bool,
+    },
+    /// List Git checkouts below a folder (bounded scan); registers nothing
+    Discover {
+        path: PathBuf,
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
     },
     /// Hook entry point (called by the agent): stores a bounded record, always answers neutrally
     Capture {
@@ -224,9 +238,23 @@ fn run() -> Result<()> {
                     store.delete_group(&name)?;
                     println!("deleted group {name} (repositories and history kept)");
                 }
-                GroupCmd::Add { name } => {
-                    let pid = project_of(&mut store, &cwd)?;
-                    println!("{}", if store.add_to_group(&name, &pid)? { "added" } else { "already a member" });
+                GroupCmd::Add { name, paths, register, yes } => {
+                    let paths = if paths.is_empty() { vec![cwd.clone()] } else { paths };
+                    // validate every path first so a rejected selection changes nothing
+                    let mut plan = Vec::new();
+                    for p in &paths {
+                        let loc = git::locate(&cwd.join(p))?; // relative paths resolve against -C
+                        let known = store.register(&loc, false).is_ok();
+                        if !(known || register && yes) {
+                            return Err(wai::Error::Invalid(format!("{} is not registered; add --register --yes to register it explicitly", loc.toplevel.display())));
+                        }
+                        plan.push(loc);
+                    }
+                    for loc in plan {
+                        let reg = store.register(&loc, register && yes)?;
+                        let added = store.add_to_group(&name, &reg.project_id)?;
+                        println!("{} {}", if added { "added" } else { "already a member:" }, loc.toplevel.display());
+                    }
                 }
                 GroupCmd::Remove { name } => {
                     let pid = project_of(&mut store, &cwd)?;
@@ -267,6 +295,17 @@ fn run() -> Result<()> {
         }
         Cmd::Pause | Cmd::Resume => unreachable!("handled in lifecycle"),
         Cmd::History { .. } | Cmd::Clear { .. } | Cmd::Remove { .. } => unreachable!("handled in lifecycle"),
+        Cmd::Discover { path, depth } => {
+            let d = git::discover(&cwd.join(&path), depth.min(4))?;
+            let mut store = storage::Store::open(&storage::data_root()?)?;
+            for c in &d.candidates {
+                let known = git::locate(c).ok().is_some_and(|l| store.register(&l, false).is_ok());
+                println!("{}\t{}", if known { "registered" } else { "new" }, render::inline(&c.to_string_lossy()));
+            }
+            if d.truncated {
+                eprintln!("scan stopped after {} directories; results are incomplete", git::DISCOVERY_MAX_DIRS);
+            }
+        }
         Cmd::Capture { provider } => {
             // Never fail or block the agent: any problem is swallowed and the response stays neutral.
             use std::io::Read;
