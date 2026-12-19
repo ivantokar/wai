@@ -3,7 +3,9 @@ use std::process::Command;
 
 const DRIVER: &str = r#"
 import os, pty, sys, time, select, fcntl, termios, struct
-exe, cwd, data, key = sys.argv[1:5]
+import json
+exe, cwd, data = sys.argv[1:4]
+keys = json.loads(sys.argv[4])
 pid, fd = pty.fork()
 if pid == 0:
     fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
@@ -24,8 +26,9 @@ def drain(t):
                 return
             out += d
 drain(1.0)
-os.write(fd, key.encode())
-drain(1.0)
+for k in keys:
+    os.write(fd, k.encode())
+    drain(0.6)
 _, status = os.waitpid(pid, 0)
 sys.stdout.buffer.write(out)
 sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 99)
@@ -50,16 +53,21 @@ fn tui_leaves_the_alternate_screen_and_exits_cleanly_on_q_and_esc() {
     }
     let data = d.path().join("data");
     assert!(Command::new(env!("CARGO_BIN_EXE_wai")).env("WAI_DATA_ROOT", &data).arg("-C").arg(&repo).args(["register", "--yes"]).status().unwrap().success());
-    for key in ["q", "\u{1b}"] {
+    // each case is a key sequence; the last key must end the program
+    for keys in [r#"["q"]"#, r#"["\u001b"]"#, r#"["\u0006", "retry", "\r", "\u001b", "q"]"#, r#"["\u0006", "\u0006", "q"]"#] {
         let out = Command::new(py)
-            .args(["-c", DRIVER, env!("CARGO_BIN_EXE_wai"), repo.to_str().unwrap(), data.to_str().unwrap(), key])
+            .args(["-c", DRIVER, env!("CARGO_BIN_EXE_wai"), repo.to_str().unwrap(), data.to_str().unwrap(), keys])
             .output()
             .unwrap();
         assert!(out.status.success(), "exit status {:?}, stderr {}", out.status.code(), String::from_utf8_lossy(&out.stderr));
         let s = String::from_utf8_lossy(&out.stdout);
         assert!(s.contains("\u{1b}[?1049h"), "TUI should enter the alternate screen");
-        assert!(s.contains("\u{1b}[?1049l"), "alternate screen must be left on exit (key {key:?})");
+        assert!(s.contains("\u{1b}[?1049l"), "alternate screen must be left on exit (keys {keys})");
         // blank cells are not rewritten, so words arrive separated by cursor moves: check tokens
         assert!(s.contains("checkout") && s.contains("Evidence"), "clean tree state is shown");
+        if keys.contains("retry") {
+            // typed characters are repainted one cell at a time, so check the result of running the query
+            assert!(s.contains("Source") && s.contains("No match in retained evidence"), "search screen opened and ran the query: {s:?}");
+        }
     }
 }

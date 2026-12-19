@@ -109,6 +109,9 @@ enum Cmd {
         reindex: bool,
         #[arg(long)]
         json: bool,
+        /// open the interactive search screen with this query (current checkout only)
+        #[arg(long)]
+        tui: bool,
     },
     /// Manage logical project groups (never register or delete repositories)
     Group {
@@ -187,6 +190,15 @@ fn project_of(store: &mut storage::Store, cwd: &std::path::Path) -> Result<Strin
         .map_err(|_| wai::Error::Invalid(format!("{} is not registered; run `wai register --yes`", loc.toplevel.display())))
 }
 
+/// Search closure for the TUI: indexes pending events of this checkout, then runs one query.
+fn tui_searcher(mut store: storage::Store, wt: String) -> wai::tui::Searcher {
+    Box::new(move |text| {
+        let ids = vec![wt.clone()];
+        store.index_pending(&ids).map_err(|e| e.to_string())?;
+        store.search(&ids, &search::Query { text: text.to_string(), limit: 50, ..Default::default() }).map_err(|e| e.to_string())
+    })
+}
+
 fn run_tui(mut app: wai::tui::App) -> Result<()> {
     use crossterm::event::{self, Event, KeyCode};
     use wai::tui::Key;
@@ -197,11 +209,16 @@ fn run_tui(mut app: wai::tui::App) -> Result<()> {
         }
         match event::read() {
             Ok(Event::Key(k)) if k.kind == event::KeyEventKind::Press => {
+                let ctrl = k.modifiers.contains(event::KeyModifiers::CONTROL);
                 let key = match k.code {
-                    KeyCode::Char('q') | KeyCode::Esc => Key::Quit,
-                    KeyCode::Char('j') | KeyCode::Down => Key::Down,
-                    KeyCode::Char('k') | KeyCode::Up => Key::Up,
-                    KeyCode::Char('?') => Key::Help,
+                    KeyCode::Char('f') if ctrl => Key::Search,
+                    KeyCode::Char('c') if ctrl => Key::Quit,
+                    KeyCode::Char(c) if !ctrl => Key::Char(c),
+                    KeyCode::Esc => Key::Esc,
+                    KeyCode::Enter => Key::Enter,
+                    KeyCode::Backspace => Key::Backspace,
+                    KeyCode::Down => Key::Down,
+                    KeyCode::Up => Key::Up,
                     _ => Key::Other,
                 };
                 if app.handle(key) {
@@ -300,7 +317,19 @@ fn run() -> Result<()> {
                 }
             }
         }
-        Cmd::Search { query, group, provider, session, file, kind, from, to, limit, offset, reindex, json } => {
+        Cmd::Search { query, group, provider, session, file, kind, from, to, limit, offset, reindex, json, tui } => {
+            if tui {
+                if group.is_some() || provider.is_some() || session.is_some() || file.is_some() || kind.is_some() || from.is_some() || to.is_some() || json {
+                    return Err(wai::Error::Invalid("--tui searches the current checkout with plain terms; use the plain command for filters, --group or --json".into()));
+                }
+                let (store, wt, top) = open_scope(&cwd)?;
+                let cmp = provenance::inspect(&store, &wt, &top)?;
+                let mut app = wai::tui::App::new(cmp);
+                app.set_searcher(tui_searcher(store, wt));
+                let text = query.join(" ");
+                app.open_search(if text.trim().is_empty() { None } else { Some(text.as_str()) });
+                return run_tui(app);
+            }
             let (mut store, scope): (storage::Store, Vec<(String, PathBuf)>) = match &group {
                 Some(g) => {
                     let store = storage::Store::open(&storage::data_root()?)?;
@@ -434,7 +463,9 @@ fn run() -> Result<()> {
         Cmd::Tui => {
             let (store, wt, top) = open_scope(&cwd)?;
             let cmp = provenance::inspect(&store, &wt, &top)?;
-            run_tui(wai::tui::App::new(cmp))?;
+            let mut app = wai::tui::App::new(cmp);
+            app.set_searcher(tui_searcher(store, wt));
+            run_tui(app)?;
         }
         Cmd::Sessions => {
             let (store, wt, _) = open_scope(&cwd)?;

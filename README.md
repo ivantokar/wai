@@ -25,7 +25,7 @@ Research evidence behind the design: `research/`. Frozen minimal contract: `docs
 
 ## Search
 
-`wai search "token refresh" --kind prompt --from 2026-12-01` searches retained evidence with SQLite FTS5. See `docs/search.md`.
+`wai search "token refresh" --kind prompt --from 2026-12-01` searches retained evidence with SQLite FTS5. In the TUI press Ctrl+F. See `docs/search.md`.
 
 ## License and support
 
