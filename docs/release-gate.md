@@ -36,7 +36,7 @@ Evidence is automated tests in `tests/` (run `cargo test`; last full run: 59 tes
 ## Open before release (maintainer decisions or work not possible here)
 
 - **License** — not chosen. No `LICENSE` file is added on purpose.
-- **Supported platform/provider matrix** — tested on macOS (arm64) only; CI workflow for macOS and Linux is added but has not run yet.
+- **Supported platform/provider matrix** — tests pass locally on macOS (arm64) and in CI on `macos-latest` and `ubuntu-latest` (GitHub-hosted runner images; exact OS/Git versions not pinned or recorded).
 - **Packaging/release artifacts**, dependency license/security review.
 - **Benchmarks** (import latency, hook latency/loss under load, memory, database size) — none measured; no performance claim.
 - **Real developer evaluation** of the product hypothesis (#1 §11) — not performed.
