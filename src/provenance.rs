@@ -188,6 +188,8 @@ struct Reported {
     whole_file_added: Option<Vec<String>>,
     session_stream: String,
     ordinal: u64,
+    /// true when built from a successful edit *request* that has no reported effect (CP-07)
+    intent: bool,
 }
 
 fn lines_of(s: &str) -> Vec<String> {
@@ -212,7 +214,7 @@ fn collect_reported(events: &[EventRow]) -> Vec<Reported> {
     for e in events.iter().filter(|e| e.kind == "file.edit.completed") {
         let reference = Reference { event_key: e.key.clone(), kind: e.kind.clone(), provider: provider_of(e), native_id: native_id(e) };
         let mk = |path: String, blocks: Vec<Block>, whole: Option<Vec<String>>| Reported {
-            reference: reference.clone(), path, blocks, whole_file_added: whole, session_stream: e.stream_id.clone(), ordinal: e.ordinal,
+            reference: reference.clone(), path, blocks, whole_file_added: whole, session_stream: e.stream_id.clone(), ordinal: e.ordinal, intent: false,
         };
         if let Some(arr) = e.payload["changes"].as_array() {
             // Codex FileChange
@@ -243,6 +245,49 @@ fn collect_reported(events: &[EventRow]) -> Vec<Reported> {
             out.push(mk(path.to_string(), blocks, whole));
         }
     }
+    out.extend(collect_intents(events));
+    out
+}
+
+/// CP-07: a successful `Edit` request whose effect was never reported (e.g. subagent transcripts carry
+/// no structured result). The recorded intent, reduced to the lines that really change, is the only
+/// content evidence. It can support an *inferred* attribution only; it never proves the file state.
+fn collect_intents(events: &[EventRow]) -> Vec<Reported> {
+    let ok: std::collections::BTreeSet<&str> = events
+        .iter()
+        .filter(|e| e.kind == "tool.completed" && e.payload["outcome"].as_str() == Some("succeeded"))
+        .filter_map(|e| e.payload["tool_use_id"].as_str())
+        .collect();
+    let effect: std::collections::BTreeSet<&str> =
+        events.iter().filter(|e| e.kind == "file.edit.completed").filter_map(|e| e.payload["tool_use_id"].as_str()).collect();
+    let mut out = Vec::new();
+    for e in events.iter().filter(|e| e.kind == "file.edit.requested") {
+        let Some(id) = e.payload["tool_use_id"].as_str() else { continue };
+        if !ok.contains(id) || effect.contains(id) || e.payload["intent"]["truncated"] == true {
+            continue;
+        }
+        let (Some(old), Some(new)) = (e.payload["intent"]["old_string"].as_str(), e.payload["intent"]["new_string"].as_str()) else { continue };
+        let Some(path) = e.payload["targets"][0]["rel_path"].as_str() else { continue };
+        let (mut o, mut n) = (lines_of(old), lines_of(new));
+        let pre = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+        o.drain(..pre);
+        n.drain(..pre);
+        let suf = o.iter().rev().zip(n.iter().rev()).take_while(|(a, b)| a == b).count();
+        o.truncate(o.len() - suf);
+        n.truncate(n.len() - suf);
+        if o.is_empty() && n.is_empty() {
+            continue;
+        }
+        out.push(Reported {
+            reference: Reference { event_key: e.key.clone(), kind: e.kind.clone(), provider: provider_of(e), native_id: id.to_string() },
+            path: path.to_string(),
+            blocks: vec![Block { old_pos: 0, removed: o, added: n }],
+            whole_file_added: None,
+            session_stream: e.stream_id.clone(),
+            ordinal: e.ordinal,
+            intent: true,
+        });
+    }
     out
 }
 
@@ -251,7 +296,11 @@ fn prompt_for(events: &[EventRow], r: &Reported) -> Option<String> {
         .iter()
         .filter(|e| e.kind == "message.user" && e.stream_id == r.session_stream && e.ordinal <= r.ordinal)
         .max_by_key(|e| e.ordinal)
-        .and_then(|e| e.payload["text"].as_str().map(str::to_owned))
+        .and_then(|e| {
+            let t = e.payload["text"].as_str()?;
+            // inside a subagent transcript the first "user" message is the parent agent's delegation
+            Some(if e.payload["sidechain"] == true { format!("[delegated by parent agent] {t}") } else { t.to_owned() })
+        })
 }
 
 /// Edit requests whose request never produced a reported effect, with their recorded outcome.
@@ -315,7 +364,22 @@ fn classify_file(path: &str, side: Side, blocks: &[Block], reported: &[Reported]
         } else {
             content_hits.iter().collect()
         };
-        if !resolved.is_empty() {
+        let (resolved_intent, resolved): (Vec<_>, Vec<_>) = resolved.into_iter().partition(|(r, _)| r.intent);
+        if resolved.is_empty() && !resolved_intent.is_empty() {
+            let actions: std::collections::BTreeSet<&str> = resolved_intent.iter().map(|(r, _)| r.reference.native_id.as_str()).collect();
+            let mut reasons = vec!["exact_intent_lines", "request_reported_success", "no_reported_effect"];
+            if actions.len() > 1 {
+                reasons.push("multiple_compatible_contributions");
+            }
+            claims.push(Claim {
+                claim: "current_attribution",
+                status: "inferred",
+                rule: "CP-07",
+                reasons,
+                evidence: resolved_intent.iter().map(|(r, _)| r.reference.clone()).collect(),
+                prompt: prompt_for(events, resolved_intent[0].0),
+            });
+        } else if !resolved.is_empty() {
             let mut reasons = vec!["exact_removed_added_lines"];
             if resolved.iter().any(|(_, pb)| pb.old_pos != b.old_pos) {
                 reasons.push("position_shifted");
@@ -352,8 +416,11 @@ fn classify_file(path: &str, side: Side, blocks: &[Block], reported: &[Reported]
     let attributed: std::collections::BTreeSet<String> =
         report.hunks.iter().flat_map(|h| h.claims.iter().flat_map(|c| c.evidence.iter().map(|e| e.event_key.clone()))).collect();
     let mut reasons = Vec::new();
-    if evidence.iter().any(|r| !attributed.contains(&r.event_key)) {
+    if file_reported.iter().any(|r| !r.intent && !attributed.contains(&r.reference.event_key)) {
         reasons.push("reported_patch_not_in_current_diff");
+    }
+    if file_reported.iter().any(|r| r.intent && !attributed.contains(&r.reference.event_key)) {
+        reasons.push("successful_edit_request_not_matched_in_current_diff");
     }
     // Shell mentions are weak and often read-only (cat, git diff): shown only for changes nothing else explains.
     let shell = if report.hunks.iter().any(|h| h.unknown) { shell_mentions(events, path) } else { vec![] };
@@ -416,5 +483,13 @@ pub fn inspect(store: &Store, worktree_id: &str, top: &Path) -> Result<Compariso
         files.push(untracked_report(top, &path, &reported, &events));
     }
     let id: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Comparison { id, files, attempts: collect_attempts(&events) })
+    // An attempt that already explains a hunk (CP-07) is not reported again as "no effect".
+    let explained: std::collections::BTreeSet<&str> = files
+        .iter()
+        .flat_map(|f| f.hunks.iter().flat_map(|h| h.claims.iter()).chain(f.file_claims.iter()))
+        .flat_map(|c| c.evidence.iter().map(|r| r.event_key.as_str()))
+        .collect();
+    let mut attempts = collect_attempts(&events);
+    attempts.retain(|a| !explained.contains(a.reference.event_key.as_str()));
+    Ok(Comparison { id, files, attempts })
 }

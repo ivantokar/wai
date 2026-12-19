@@ -44,6 +44,6 @@ Evidence is automated tests in `tests/` (run `cargo test`; last full run: see CI
 
 - Benchmarks (deferred by the maintainer).
 - Real developer evaluation of the product hypothesis (#1 §11): not performed; the maintainer did not address it separately.
-- Codex hook payload validation; Codex fork/subagent and Claude subagent sessions.
+- Codex hook payload validation (blocked: project hooks need persisted hook trust; the only bypass is the CLI's `--dangerously-bypass-hook-trust` flag or editing global config, neither used without maintainer approval); Codex fork/subagent sessions. Claude subagent sessions were validated on 2026-12-19 (`research/m0.1/claude-subagents-2.1.353.md`) and led to rule CP-07.
 - Lazy-fetch / partial-clone Git behavior.
 - Packaging and release artifacts, dependency license/security review. This is a pre-release (0.0.1) source tree; no release is published.
