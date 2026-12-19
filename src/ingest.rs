@@ -54,7 +54,7 @@ fn anchor_window(f: &mut File, offset: u64) -> Result<String> {
 
 /// Add `rel_path` (worktree-relative) next to absolute paths found in targets/changes/file_path.
 /// Paths outside the worktree keep only the native absolute path (opaque context, never rewritten).
-fn add_relative_paths(payload: &mut Value, top: &Path) {
+pub fn add_relative_paths(payload: &mut Value, top: &Path) {
     let rel = |p: &str| Path::new(p).strip_prefix(top).ok().map(|r| r.to_string_lossy().into_owned());
     for key in ["targets", "changes"] {
         if let Some(arr) = payload[key].as_array_mut() {
@@ -186,6 +186,7 @@ pub fn import_file(store: &mut Store, provider: Provider, path: &Path) -> Result
             next_offset: offset,
             anchor: &anchor,
             worktree_id: wt.as_deref(),
+            ack_inbox: None,
             events,
         })?;
         rep.records_new += out.record_new as u64;

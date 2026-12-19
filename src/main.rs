@@ -25,6 +25,33 @@ enum GroupCmd {
 }
 
 #[derive(Subcommand)]
+enum HooksCmd {
+    Install {
+        /// codex | claude
+        provider: String,
+        /// hook configuration file (default: the provider's user-level file)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        yes: bool,
+    },
+    Uninstall {
+        provider: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+fn default_hook_config(provider: &str) -> Result<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| wai::Error::Invalid("HOME is not set".into()))?);
+    match provider {
+        "claude" => Ok(std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home.join(".claude")).join("settings.json")),
+        "codex" => Ok(std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex")).join("hooks.json")),
+        o => Err(wai::Error::Invalid(format!("unknown provider {o}"))),
+    }
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Register the current Git checkout (requires --yes; never implicit)
     Register {
@@ -46,6 +73,21 @@ enum Cmd {
     Group {
         #[command(subcommand)]
         cmd: GroupCmd,
+    },
+    /// Hook entry point (called by the agent): stores a bounded record, always answers neutrally
+    Capture {
+        #[arg(long)]
+        provider: String,
+    },
+    /// Install or remove Wai's hook entries in an agent's hook configuration (explicit, reversible)
+    Hooks {
+        #[command(subcommand)]
+        cmd: HooksCmd,
+    },
+    /// Enable or disable live capture for the current checkout (independent of history import)
+    Live {
+        #[arg(long)]
+        off: bool,
     },
     /// Interactive view of changes and their evidence
     Tui,
@@ -183,6 +225,42 @@ fn run() -> Result<()> {
                 print!("{}", render::changes(&c));
             }
         }
+        Cmd::Capture { provider } => {
+            // Never fail or block the agent: any problem is swallowed and the response stays neutral.
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = std::io::stdin().take(wai::adapters::hook::MAX_RAW as u64 + 1).read_to_end(&mut buf);
+            let p = if provider == "codex" { Provider::Codex } else { Provider::Claude };
+            if let Ok(root) = storage::data_root() {
+                let _ = wai::capture::capture(&root, p, &buf);
+            }
+            println!("{}", wai::capture::NEUTRAL_RESPONSE);
+        }
+        Cmd::Hooks { cmd } => match cmd {
+            HooksCmd::Install { provider, config, yes } => {
+                if !yes {
+                    return Err(wai::Error::Invalid("installing hooks edits the agent's configuration; re-run with --yes".into()));
+                }
+                let path = match config { Some(c) => c, None => default_hook_config(&provider)? };
+                let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+                let n = wai::capture::install(&path, &exe, &provider)?;
+                println!("added {n} hook entr{} to {}", if n == 1 { "y" } else { "ies" }, path.display());
+                if provider == "codex" {
+                    println!("note: Codex asks you to trust new hooks before they run");
+                }
+            }
+            HooksCmd::Uninstall { provider, config } => {
+                let path = match config { Some(c) => c, None => default_hook_config(&provider)? };
+                println!("removed {} Wai hook entries from {}", wai::capture::uninstall(&path)?, path.display());
+            }
+        },
+        Cmd::Live { off } => {
+            let loc = git::locate(&cwd)?;
+            let mut store = storage::Store::open(&storage::data_root()?)?;
+            let reg = store.register(&loc, false).map_err(|_| wai::Error::Invalid(format!("{} is not registered; run `wai register --yes`", loc.toplevel.display())))?;
+            store.set_live_capture(&reg.worktree_id, !off)?;
+            println!("live capture {} for {}", if off { "disabled" } else { "enabled" }, loc.toplevel.display());
+        }
         Cmd::Tui => {
             let (store, wt, top) = open_scope(&cwd)?;
             let cmp = provenance::inspect(&store, &wt, &top)?;
@@ -194,6 +272,10 @@ fn run() -> Result<()> {
         }
         Cmd::Import { provider, file } => {
             let mut store = storage::Store::open(&storage::data_root()?)?;
+            let drained = wai::capture::drain(&mut store, 10_000)?;
+            if drained > 0 {
+                println!("drained {drained} captured hook record(s)");
+            }
             let providers: Vec<Provider> = match provider.as_deref() {
                 None => vec![Provider::Codex, Provider::Claude],
                 Some("codex") => vec![Provider::Codex],

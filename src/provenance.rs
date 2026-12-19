@@ -266,10 +266,10 @@ fn collect_attempts(events: &[EventRow]) -> Vec<Attempt> {
         .filter(|e| e.kind == "file.edit.completed")
         .filter_map(|e| e.payload["tool_use_id"].as_str().map(str::to_owned))
         .collect();
-    let mut out = Vec::new();
+    let mut out: Vec<Attempt> = Vec::new();
     for e in events.iter().filter(|e| e.kind == "file.edit.requested") {
         let Some(id) = e.payload["tool_use_id"].as_str() else { continue };
-        if effect.contains(id) {
+        if effect.contains(id) || out.iter().any(|a| a.reference.native_id == id) {
             continue;
         }
         let outcome = completed.get(id).cloned().unwrap_or_else(|| "unknown".into());
@@ -323,8 +323,13 @@ fn classify_file(path: &str, side: Side, blocks: &[Block], reported: &[Reported]
             if git_dupes > 1 {
                 reasons.push("disambiguated_by_position");
             }
-            if resolved.len() > 1 {
+            let actions: std::collections::BTreeSet<(String, String)> =
+                resolved.iter().map(|(r, _)| (r.reference.provider.clone(), r.reference.native_id.clone())).collect();
+            if actions.len() > 1 {
                 reasons.push("multiple_compatible_contributions");
+            }
+            if resolved.len() > actions.len() {
+                reasons.push("corroborated_by_multiple_observations");
             }
             let evidence: Vec<Reference> = resolved.iter().map(|(r, _)| r.reference.clone()).collect();
             claims.push(Claim { claim: "content_match", status: "observed", rule: "exact-lines", reasons: reasons.clone(), evidence: evidence.clone(), prompt: None });

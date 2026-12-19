@@ -1,5 +1,6 @@
 //! Wai core library. Binary is the composition root (`main.rs`).
 pub mod adapters;
+pub mod capture;
 pub mod git;
 pub mod identity;
 pub mod ingest;

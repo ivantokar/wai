@@ -1,6 +1,7 @@
 //! Provider adapters: native record -> canonical event observations (contract §4).
 pub mod claude;
 pub mod codex;
+pub mod hook;
 
 use serde_json::Value;
 

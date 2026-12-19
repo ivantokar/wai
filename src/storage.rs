@@ -76,6 +76,21 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         PRIMARY KEY (group_id, project_id)
     );
     ",
+), (
+    3,
+    "
+    ALTER TABLE worktrees ADD COLUMN live_capture INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE inbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        capture_id TEXT NOT NULL UNIQUE,
+        provider TEXT NOT NULL,
+        worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+        authorization_generation INTEGER NOT NULL,
+        received_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+        envelope_version INTEGER NOT NULL,
+        payload TEXT NOT NULL CHECK (json_valid(payload))
+    );
+    ",
 )];
 
 pub struct Store {
@@ -345,6 +360,68 @@ impl Store {
         Ok(id)
     }
 
+    /// Open an existing database for a short-lived hook invocation: no migration, no directory
+    /// creation, short busy timeout. Fails if the database is missing or not at the expected schema.
+    pub fn open_for_capture(root: &Path) -> Result<Store> {
+        let db = root.join("wai.sqlite3");
+        if !db.exists() {
+            return Err(Error::Invalid("no database".into()));
+        }
+        let conn = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(std::time::Duration::from_millis(150))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let s = Store { conn };
+        if s.schema_version()? != MIGRATIONS.last().map_or(0, |m| m.0) {
+            return Err(Error::Invalid("schema version mismatch".into()));
+        }
+        Ok(s)
+    }
+
+    pub fn worktree_top(&self, worktree_id: &str) -> Result<Option<PathBuf>> {
+        Ok(self.conn.query_row("SELECT toplevel FROM worktrees WHERE id=?1", [worktree_id], |r| r.get::<_, Vec<u8>>(0)).optional()?.map(bytes_path))
+    }
+
+    pub fn set_live_capture(&mut self, worktree_id: &str, on: bool) -> Result<()> {
+        self.conn.execute("UPDATE worktrees SET live_capture = ?2 WHERE id = ?1", params![worktree_id, on as i64])?;
+        Ok(())
+    }
+
+    /// Worktree eligible for live capture containing `cwd`: (worktree id, authorization generation).
+    pub fn live_scope(&self, cwd: &Path) -> Result<Option<(String, i64)>> {
+        let c = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let mut st = self.conn.prepare("SELECT id, toplevel, authorization_generation FROM worktrees WHERE live_capture = 1 AND paused = 0")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?)))?;
+        let mut best: Option<(String, usize, i64)> = None;
+        for r in rows {
+            let (id, top, g) = r?;
+            let top = bytes_path(top);
+            if c.starts_with(&top) && best.as_ref().is_none_or(|b| top.components().count() > b.1) {
+                best = Some((id, top.components().count(), g));
+            }
+        }
+        Ok(best.map(|b| (b.0, b.2)))
+    }
+
+    /// Persist one bounded, already-filtered hook envelope. Returns false for a duplicate.
+    pub fn inbox_insert(&mut self, capture_id: &str, provider: &str, worktree_id: &str, generation: i64, payload: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT INTO inbox(capture_id, provider, worktree_id, authorization_generation, envelope_version, payload) VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(capture_id) DO NOTHING",
+            params![capture_id, provider, worktree_id, generation, payload],
+        )? == 1)
+    }
+
+    /// Pending inbox rows, oldest first, whose authorization generation is still current.
+    /// Rows from an older generation (cleared/revoked since capture) are deleted, never imported.
+    pub fn inbox_pending(&mut self, limit: usize) -> Result<Vec<InboxRow>> {
+        self.conn.execute(
+            "DELETE FROM inbox WHERE authorization_generation <> (SELECT authorization_generation FROM worktrees w WHERE w.id = inbox.worktree_id)",
+            [],
+        )?;
+        let mut st = self.conn.prepare("SELECT id, provider, worktree_id, payload FROM inbox ORDER BY id LIMIT ?1")?;
+        let rows = st.query_map([limit as i64], |r| Ok(InboxRow { id: r.get(0)?, provider: r.get(1)?, worktree_id: r.get(2)?, payload: r.get(3)? }))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Idempotently ingest one record with its events and advance the checkpoint in ONE transaction.
     pub fn ingest_record(&mut self, rec: &RecordInput<'_>) -> Result<IngestOutcome> {
         let tx = self.conn.transaction()?;
@@ -370,6 +447,9 @@ impl Store {
              WHERE excluded.committed_ordinal >= committed_ordinal",
             params![rec.stream_id, rec.ordinal as i64, rec.next_offset as i64, rec.anchor],
         )?;
+        if let Some(id) = rec.ack_inbox {
+            tx.execute("DELETE FROM inbox WHERE id = ?1", [id])?; // atomic with the events it produced
+        }
         tx.commit()?;
         Ok(out)
     }
@@ -409,7 +489,7 @@ impl Store {
     }
 
     pub fn count(&self, table: &str) -> Result<i64> {
-        const TABLES: &[&str] = &["projects", "worktrees", "source_streams", "source_records", "events", "artifacts", "source_checkpoints"];
+        const TABLES: &[&str] = &["projects", "worktrees", "source_streams", "source_records", "events", "artifacts", "source_checkpoints", "inbox"];
         if !TABLES.contains(&table) {
             return Err(Error::Invalid(format!("unknown table {table}")));
         }
@@ -421,6 +501,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM source_records WHERE worktree_id=?1", [worktree_id])?;
         tx.execute("DELETE FROM artifacts WHERE worktree_id=?1", [worktree_id])?;
+        tx.execute("DELETE FROM inbox WHERE worktree_id=?1", [worktree_id])?;
         tx.execute("UPDATE worktrees SET authorization_generation = authorization_generation + 1 WHERE id=?1", [worktree_id])?;
         tx.commit()?;
         Ok(())
@@ -434,6 +515,14 @@ pub struct EventRow {
     pub stream_id: String,
     pub ordinal: u64,
     pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct InboxRow {
+    pub id: i64,
+    pub provider: String,
+    pub worktree_id: String,
+    pub payload: String,
 }
 
 pub struct EventInput<'a> {
@@ -453,6 +542,7 @@ pub struct RecordInput<'a> {
     pub next_offset: u64,
     pub anchor: &'a str,
     pub worktree_id: Option<&'a str>,
+    pub ack_inbox: Option<i64>,
     pub events: Vec<EventInput<'a>>,
 }
 
