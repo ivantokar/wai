@@ -123,10 +123,8 @@ fn documents(kind: &str, p: &Value) -> Vec<Doc> {
         "command.requested" | "command.completed" => out.extend(text_of(&p["command"]).map(|text| Doc { field: "command", path: None, text })),
         "file.edit.requested" | "file.edit.completed" => {
             let mut paths: Vec<String> = Vec::new();
-            for key in ["rel_path"] {
-                if let Some(s) = p[key].as_str() {
-                    paths.push(s.to_string());
-                }
+            if let Some(s) = p["rel_path"].as_str() {
+                paths.push(s.to_string());
             }
             for key in ["targets", "changes"] {
                 for t in p[key].as_array().into_iter().flatten() {
