@@ -1,5 +1,6 @@
 //! Minimal Ratatui interface: changes list on the left, evidence detail on the right.
 use crate::provenance::{Comparison, FileReport, HunkReport};
+use crate::graph::{self, Graph, Root};
 use crate::search::{Hit, Page};
 use crate::render::inline as safe;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -17,6 +18,22 @@ pub struct App {
     mode: Mode,
     search: SearchState,
     searcher: Option<Searcher>,
+    grapher: Option<Grapher>,
+    /// navigation stack of explored graphs; Esc pops one level
+    graphs: Vec<GraphView>,
+    /// one-line message shown in the footer until the next key
+    notice: String,
+    /// where Esc from the graph returns to
+    graph_from: Mode,
+}
+
+/// Builds the graph for a root. Errors are shown as a notice, never panic.
+pub type Grapher = Box<dyn FnMut(Root) -> std::result::Result<Graph, String>>;
+
+struct GraphView {
+    graph: Graph,
+    rows: Vec<graph::Row>,
+    list: ListState,
 }
 
 /// Runs one query for the TUI. Errors are shown in the status line, never panic.
@@ -26,6 +43,7 @@ pub type Searcher = Box<dyn FnMut(&str) -> std::result::Result<Page, String>>;
 pub enum Mode {
     Changes,
     Search,
+    Graph,
 }
 
 #[derive(Default)]
@@ -55,6 +73,8 @@ pub enum Key {
     Esc,
     /// open or close the search screen (Ctrl+F)
     Search,
+    /// open the evidence graph for the current selection (`g`, or Ctrl+G in search)
+    Graph,
 }
 
 impl App {
@@ -70,11 +90,87 @@ impl App {
         if !rows.is_empty() {
             state.select(Some(0));
         }
-        App { cmp, rows, state, show_help: false, mode: Mode::Changes, search: SearchState::default(), searcher: None }
+        App { cmp, rows, state, show_help: false, mode: Mode::Changes, search: SearchState::default(), searcher: None, grapher: None, graphs: Vec::new(), notice: String::new(), graph_from: Mode::Changes }
     }
 
     pub fn set_searcher(&mut self, s: Searcher) {
         self.searcher = Some(s);
+    }
+
+    pub fn set_grapher(&mut self, g: Grapher) {
+        self.grapher = Some(g);
+    }
+
+    /// Root of the exploration for what is selected right now.
+    fn current_root(&self) -> Option<Root> {
+        match self.mode {
+            Mode::Search => self.search.list.selected().and_then(|i| self.search.hits.get(i)).map(|h| Root::Event { key: h.event_key.clone() }),
+            _ => {
+                let (f, h) = self.selected()?;
+                Some(match h {
+                    Some(_) => Root::Hunk { path: f.path.clone(), index: self.rows.get(self.state.selected()?)?.1? },
+                    None => Root::File { path: f.path.clone() },
+                })
+            }
+        }
+    }
+
+    fn push_graph(&mut self, root: Root) {
+        let Some(grapher) = self.grapher.as_mut() else {
+            self.notice = "graph is not available here".into();
+            return;
+        };
+        match grapher(root) {
+            Ok(g) => {
+                let rows = graph::rows(&g);
+                let mut list = ListState::default();
+                if !rows.is_empty() {
+                    list.select(Some(0));
+                }
+                if self.graphs.is_empty() {
+                    self.graph_from = self.mode;
+                }
+                self.graphs.push(GraphView { graph: g, rows, list });
+                self.mode = Mode::Graph;
+            }
+            Err(e) => self.notice = format!("graph failed: {e}"),
+        }
+    }
+
+    fn open_graph(&mut self) {
+        match self.current_root() {
+            Some(r) => self.push_graph(r),
+            None => self.notice = "nothing selected to explore".into(),
+        }
+    }
+
+    fn handle_graph(&mut self, k: Key) -> bool {
+        let Some(v) = self.graphs.last_mut() else {
+            self.mode = Mode::Changes;
+            return false;
+        };
+        let n = v.rows.len();
+        match k {
+            Key::Quit => return true,
+            Key::Esc | Key::Graph | Key::Char('g') => {
+                self.graphs.pop();
+                if self.graphs.is_empty() {
+                    self.mode = self.graph_from;
+                }
+            }
+            Key::Down | Key::Char('j') if n > 0 => v.list.select(Some((v.list.selected().unwrap_or(0) + 1).min(n - 1))),
+            Key::Up | Key::Char('k') if n > 0 => v.list.select(Some(v.list.selected().unwrap_or(0).saturating_sub(1))),
+            Key::Char('?') | Key::Help => self.show_help = !self.show_help,
+            Key::Enter => {
+                let next = v.list.selected().and_then(|i| v.rows.get(i)).and_then(|r| Root::from_node_id(&r.other));
+                match next {
+                    Some(r) => self.push_graph(r),
+                    None => self.notice = "this node cannot be explored further (sessions are not expanded)".into(),
+                }
+            }
+            _ => {}
+        }
+        false
     }
 
     pub fn mode(&self) -> Mode {
@@ -138,6 +234,14 @@ impl App {
 
     /// Returns true when the app should exit.
     pub fn handle(&mut self, k: Key) -> bool {
+        self.notice.clear();
+        if self.mode == Mode::Graph {
+            return self.handle_graph(k);
+        }
+        if k == Key::Graph || (k == Key::Char('g') && self.mode == Mode::Changes) {
+            self.open_graph();
+            return false;
+        }
         if k == Key::Search {
             self.mode = if self.mode == Mode::Search { Mode::Changes } else { Mode::Search };
             return false;
@@ -255,11 +359,85 @@ impl App {
         f.render_stateful_widget(list, cols[0], &mut self.search.list);
         let detail = Paragraph::new(self.search_detail()).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title("Source"));
         f.render_widget(detail, cols[1]);
-        let footer = if self.show_help { "type to edit   Enter: search   Up/Down: results   Esc or Ctrl+F: back to changes   Lexical match only" } else { "Enter search  Esc back  Ctrl+F toggle" };
+        let footer = if self.show_help { "type to edit   Enter: search   Up/Down: results   Ctrl+G: graph of result   Esc or Ctrl+F: back to changes   Lexical match only" } else { "Enter search  Ctrl+G graph  Esc back" };
+        let footer = if self.notice.is_empty() { footer.to_string() } else { safe(&self.notice) };
         f.render_widget(Paragraph::new(footer), outer[2]);
     }
 
+    fn draw_graph(&mut self, f: &mut Frame) {
+        let level = self.graphs.len();
+        let Some(v) = self.graphs.last_mut() else { return };
+        let outer = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(3), Constraint::Length(1)]).split(f.area());
+        let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(55), Constraint::Percentage(45)]).split(outer[0]);
+        let g = &v.graph;
+        let items: Vec<ListItem> = v
+            .rows
+            .iter()
+            .map(|r| {
+                let e = &g.edges[r.edge];
+                ListItem::new(format!(
+                    "{}{} {} [{}; {}]{} {}{}",
+                    "  ".repeat(r.indent),
+                    if r.inverse { "<-" } else { "->" },
+                    e.kind,
+                    graph::status_word(e.status),
+                    e.rule,
+                    if e.competing { " competing" } else { "" },
+                    safe(&graph::node_label(g, &r.other)),
+                    if r.cross_ref { " (cross reference)" } else { "" }
+                ))
+            })
+            .collect();
+        let title = format!("Evidence graph  root: {}  depth {}  level {}", safe(&graph::node_label(g, &g.root)), g.depth, level);
+        let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title)).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        let g = &self.graphs.last().unwrap().graph;
+        let mut lines: Vec<Line> = Vec::new();
+        let sel = self.graphs.last().unwrap().list.selected().and_then(|i| self.graphs.last().unwrap().rows.get(i).cloned());
+        match sel {
+            Some(r) => {
+                let e = &g.edges[r.edge];
+                lines.push(Line::styled(format!("{} - {}", e.kind, graph::status_word(e.status)), Style::new().add_modifier(Modifier::BOLD)));
+                lines.push(Line::from(format!("rule: {}   method: {}", safe(&e.rule), e.method)));
+                lines.push(Line::from(format!("stored: {}", safe(&graph::node_label(g, &e.from)))));
+                lines.push(Line::from(format!("     -> {}", safe(&graph::node_label(g, &e.to)))));
+                if !e.reasons.is_empty() {
+                    lines.push(Line::from(format!("why: {}", safe(&e.reasons.join(", ")))));
+                }
+                if let Some(l) = e.limitation {
+                    lines.push(Line::from(format!("limit: {l}")));
+                }
+                if e.competing {
+                    lines.push(Line::from("Competing candidate: other recorded actions fit the same change; none is preferred."));
+                }
+                for k in &e.evidence {
+                    lines.push(Line::from(format!("evidence: {}", safe(&k[..k.len().min(16)]))));
+                }
+            }
+            None => lines.push(Line::from("No relations found for this root.")),
+        }
+        lines.push(Line::from(""));
+        for t in &g.truncated {
+            lines.push(Line::from(format!("truncated: {}", safe(t))));
+        }
+        for gap in &g.gaps {
+            lines.push(Line::from(format!("gap: {}", safe(gap))));
+        }
+        let detail = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title("Claim"));
+        f.render_stateful_widget(list, cols[0], &mut self.graphs.last_mut().unwrap().list);
+        f.render_widget(detail, cols[1]);
+        let footer = if self.show_help {
+            "Up/Down move  Enter explore node  Esc back  Observed=direct support  Inferred=documented association, never causal"
+        } else {
+            "Enter explore  Esc back  ? help"
+        };
+        let footer = if self.notice.is_empty() { footer.to_string() } else { safe(&self.notice) };
+        f.render_widget(Paragraph::new(footer), outer[1]);
+    }
+
     pub fn draw(&mut self, f: &mut Frame) {
+        if self.mode == Mode::Graph {
+            return self.draw_graph(f);
+        }
         if self.mode == Mode::Search {
             return self.draw_search(f);
         }
@@ -284,7 +462,8 @@ impl App {
         f.render_stateful_widget(list, cols[0], &mut self.state);
         let detail = Paragraph::new(self.detail()).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title("Evidence"));
         f.render_widget(detail, cols[1]);
-        let footer = if self.show_help { "j/k or arrows: move   Ctrl+F: search   ?: help   q: quit   Attribution is inferred unless marked observed" } else { "j/k move  Ctrl+F search  ? help  q quit" };
+        let footer = if self.show_help { "j/k or arrows: move   g: evidence graph   Ctrl+F: search   ?: help   q: quit   Attribution is inferred unless marked observed" } else { "j/k move  g graph  Ctrl+F search  ? help  q quit" };
+        let footer = if self.notice.is_empty() { footer.to_string() } else { safe(&self.notice) };
         f.render_widget(Paragraph::new(footer), outer[1]);
     }
 }

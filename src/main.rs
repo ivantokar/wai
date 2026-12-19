@@ -206,6 +206,15 @@ fn project_of(store: &mut storage::Store, cwd: &std::path::Path) -> Result<Strin
         .map_err(|_| wai::Error::Invalid(format!("{} is not registered; run `wai register --yes`", loc.toplevel.display())))
 }
 
+/// Graph closure for the TUI: recomputes the comparison and events each time so the view is never stale.
+fn tui_grapher(store: storage::Store, wt: String, top: PathBuf) -> wai::tui::Grapher {
+    Box::new(move |root| {
+        let cmp = provenance::inspect(&store, &wt, &top).map_err(|e| e.to_string())?;
+        let events = store.events_detailed(&wt).map_err(|e| e.to_string())?;
+        graph::explore(&events, &cmp, &top, root, 2).map_err(|e| e.to_string())
+    })
+}
+
 /// Search closure for the TUI: indexes pending events of this checkout, then runs one query.
 fn tui_searcher(mut store: storage::Store, wt: String) -> wai::tui::Searcher {
     Box::new(move |text| {
@@ -228,6 +237,7 @@ fn run_tui(mut app: wai::tui::App) -> Result<()> {
                 let ctrl = k.modifiers.contains(event::KeyModifiers::CONTROL);
                 let key = match k.code {
                     KeyCode::Char('f') if ctrl => Key::Search,
+                    KeyCode::Char('g') if ctrl => Key::Graph,
                     KeyCode::Char('c') if ctrl => Key::Quit,
                     KeyCode::Char(c) if !ctrl => Key::Char(c),
                     KeyCode::Esc => Key::Esc,
@@ -341,6 +351,7 @@ fn run() -> Result<()> {
                 let (store, wt, top) = open_scope(&cwd)?;
                 let cmp = provenance::inspect(&store, &wt, &top)?;
                 let mut app = wai::tui::App::new(cmp);
+                app.set_grapher(tui_grapher(storage::Store::open(&storage::data_root()?)?, wt.clone(), top.clone()));
                 app.set_searcher(tui_searcher(store, wt));
                 let text = query.join(" ");
                 app.open_search(if text.trim().is_empty() { None } else { Some(text.as_str()) });
@@ -501,6 +512,7 @@ fn run() -> Result<()> {
             let (store, wt, top) = open_scope(&cwd)?;
             let cmp = provenance::inspect(&store, &wt, &top)?;
             let mut app = wai::tui::App::new(cmp);
+            app.set_grapher(tui_grapher(storage::Store::open(&storage::data_root()?)?, wt.clone(), top.clone()));
             app.set_searcher(tui_searcher(store, wt));
             run_tui(app)?;
         }

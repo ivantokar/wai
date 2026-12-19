@@ -71,3 +71,32 @@ fn tui_leaves_the_alternate_screen_and_exits_cleanly_on_q_and_esc() {
         }
     }
 }
+
+#[test]
+fn graph_view_opens_on_a_real_change_and_the_terminal_is_restored() {
+    let Some(py) = python() else { return };
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("r");
+    std::fs::create_dir_all(&repo).unwrap();
+    for a in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "t@example.invalid"], &["config", "user.name", "T"]] {
+        assert!(Command::new("git").current_dir(&repo).args(a).status().unwrap().success());
+    }
+    std::fs::write(repo.join("f"), "one\n").unwrap();
+    for a in [&["add", "-A"][..], &["commit", "-qm", "b"]] {
+        assert!(Command::new("git").current_dir(&repo).args(a).status().unwrap().success());
+    }
+    std::fs::write(repo.join("f"), "two\n").unwrap(); // a change nothing explains
+    let data = d.path().join("data");
+    assert!(Command::new(env!("CARGO_BIN_EXE_wai")).env("WAI_DATA_ROOT", &data).arg("-C").arg(&repo).args(["register", "--yes"]).status().unwrap().success());
+    // file row -> graph -> back -> hunk row -> graph -> back -> quit
+    for keys in [r#"["g", "\u001b", "q"]"#, r#"["j", "g", "\r", "\u001b", "\u001b", "q"]"#] {
+        let out = Command::new(py)
+            .args(["-c", DRIVER, env!("CARGO_BIN_EXE_wai"), repo.to_str().unwrap(), data.to_str().unwrap(), keys])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "exit status {:?} for {keys}, stderr {}", out.status.code(), String::from_utf8_lossy(&out.stderr));
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(s.contains("Claim") && s.contains("Evidence"), "graph screen drawn for {keys}: {s:?}");
+        assert!(s.contains("\u{1b}[?1049l"), "alternate screen left for {keys}");
+    }
+}

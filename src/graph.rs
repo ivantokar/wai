@@ -63,6 +63,7 @@ pub struct Graph {
     pub gaps: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Root {
     Hunk { path: String, index: usize },
     File { path: String },
@@ -381,48 +382,92 @@ pub fn explore(events: &[EventRow], cmp: &Comparison, toplevel: &Path, root: Roo
     Ok(g)
 }
 
-/// Deterministic text rendering as an expandable relation tree. Repeated nodes are cross-referenced,
-/// never expanded twice, so cycles terminate.
-pub fn render(g: &Graph) -> String {
-    use std::fmt::Write;
-    let node: BTreeMap<&str, &Node> = g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let mut out = String::new();
-    let dist: BTreeMap<String, usize> = g.nodes.iter().map(|n| (n.id.clone(), n.distance)).collect();
-    let label = |id: &str| node.get(id).map_or_else(|| id.to_string(), |n| format!("{} [{}] {}", n.kind, n.state, n.label));
-    let _ = writeln!(out, "Evidence graph  comparison {}  depth {}", &g.comparison_id[..g.comparison_id.len().min(16)], g.depth);
-    let _ = writeln!(out, "root: {}", label(&g.root));
-    let mut shown: BTreeSet<&str> = BTreeSet::new();
-    shown.insert(&g.root);
-    let mut printed: BTreeSet<(&str, &str, &str)> = BTreeSet::new();
-    #[allow(clippy::too_many_arguments)]
-    fn walk<'a>(g: &'a Graph, dist: &BTreeMap<String, usize>, id: &'a str, indent: usize, shown: &mut BTreeSet<&'a str>, printed: &mut BTreeSet<(&'a str, &'a str, &'a str)>, label: &dyn Fn(&str) -> String, out: &mut String) {
-        use std::fmt::Write;
-        let mut es: Vec<&Edge> = g.edges.iter().filter(|e| e.from == id || e.to == id).collect();
-        es.sort_by(|a, b| (a.kind, &a.from, &a.to).cmp(&(b.kind, &b.from, &b.to)));
-        for e in es {
-            // each stored edge is printed once; a node reached again is cross-referenced, not re-expanded
-            if !printed.insert((e.from.as_str(), e.kind, e.to.as_str())) {
+impl Root {
+    /// Root for a node id of an existing graph; sessions are hubs and cannot be a root.
+    pub fn from_node_id(id: &str) -> Option<Root> {
+        if let Some(rest) = id.strip_prefix("hunk:") {
+            let (path, idx) = rest.rsplit_once('#')?;
+            return Some(Root::Hunk { path: path.to_string(), index: idx.parse().ok()? });
+        }
+        if let Some(path) = id.strip_prefix("file:") {
+            return Some(Root::File { path: path.to_string() });
+        }
+        id.strip_prefix("event:").map(|key| Root::Event { key: key.to_string() })
+    }
+}
+
+/// One line of the relation tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    /// index into `Graph::edges`
+    pub edge: usize,
+    pub indent: usize,
+    /// node on the other side of the edge, as seen from the parent
+    pub other: String,
+    /// the edge is traversed against its stored direction
+    pub inverse: bool,
+    /// the node is already placed elsewhere in the tree (or is not on a shortest route): not expanded here
+    pub cross_ref: bool,
+}
+
+pub fn node_label(g: &Graph, id: &str) -> String {
+    g.nodes.iter().find(|n| n.id == id).map_or_else(|| id.to_string(), |n| format!("{} [{}] {}", n.kind, n.state, n.label))
+}
+
+pub fn status_word(status: &str) -> &'static str {
+    if status == "observed" {
+        "Observed"
+    } else {
+        "Inferred"
+    }
+}
+
+/// Deterministic relation tree: each stored edge appears once, each node is expanded once, so cycles
+/// terminate; only shortest-route edges recurse, the others are cross references.
+pub fn rows(g: &Graph) -> Vec<Row> {
+    let dist: BTreeMap<&str, usize> = g.nodes.iter().map(|n| (n.id.as_str(), n.distance)).collect();
+    let mut out = Vec::new();
+    let mut shown: BTreeSet<&str> = BTreeSet::from([g.root.as_str()]);
+    let mut printed: BTreeSet<usize> = BTreeSet::new();
+    fn walk<'a>(g: &'a Graph, dist: &BTreeMap<&str, usize>, id: &'a str, indent: usize, shown: &mut BTreeSet<&'a str>, printed: &mut BTreeSet<usize>, out: &mut Vec<Row>) {
+        let mut es: Vec<usize> = (0..g.edges.len()).filter(|i| g.edges[*i].from == id || g.edges[*i].to == id).collect();
+        es.sort_by(|a, b| (g.edges[*a].kind, &g.edges[*a].from, &g.edges[*a].to).cmp(&(g.edges[*b].kind, &g.edges[*b].from, &g.edges[*b].to)));
+        for i in es {
+            if !printed.insert(i) {
                 continue;
             }
+            let e = &g.edges[i];
             let (other, inverse) = if e.from == id { (e.to.as_str(), false) } else { (e.from.as_str(), true) };
-            let pad = "  ".repeat(indent);
-            let arrow = if inverse { "<-" } else { "->" };
-            let _ = writeln!(out, "{pad}{arrow} {} [{}; {}]{}", e.kind, if e.status == "observed" { "Observed" } else { "Inferred" }, e.rule, if e.competing { " (competing candidate)" } else { "" });
-            if !e.reasons.is_empty() {
-                let _ = writeln!(out, "{pad}   why: {}", e.reasons.join(", "));
-            }
-            if let Some(l) = e.limitation {
-                let _ = writeln!(out, "{pad}   limit: {l}");
-            }
             let tree_edge = dist.get(other).copied() == dist.get(id).map(|d| d + 1);
             let first = tree_edge && shown.insert(other);
-            let _ = writeln!(out, "{pad}   {} {}", if first { "o" } else { "(cross reference)" }, label(other));
+            out.push(Row { edge: i, indent, other: other.to_string(), inverse, cross_ref: !first });
             if first {
-                walk(g, dist, other, indent + 1, shown, printed, label, out);
+                walk(g, dist, other, indent + 1, shown, printed, out);
             }
         }
     }
-    walk(g, &dist, &g.root, 0, &mut shown, &mut printed, &label, &mut out);
+    walk(g, &dist, &g.root, 0, &mut shown, &mut printed, &mut out);
+    out
+}
+
+/// Deterministic text rendering of `rows`.
+pub fn render(g: &Graph) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "Evidence graph  comparison {}  depth {}", &g.comparison_id[..g.comparison_id.len().min(16)], g.depth);
+    let _ = writeln!(out, "root: {}", node_label(g, &g.root));
+    for r in rows(g) {
+        let e = &g.edges[r.edge];
+        let pad = "  ".repeat(r.indent);
+        let _ = writeln!(out, "{pad}{} {} [{}; {}]{}", if r.inverse { "<-" } else { "->" }, e.kind, status_word(e.status), e.rule, if e.competing { " (competing candidate)" } else { "" });
+        if !e.reasons.is_empty() {
+            let _ = writeln!(out, "{pad}   why: {}", e.reasons.join(", "));
+        }
+        if let Some(l) = e.limitation {
+            let _ = writeln!(out, "{pad}   limit: {l}");
+        }
+        let _ = writeln!(out, "{pad}   {} {}", if r.cross_ref { "(cross reference)" } else { "o" }, node_label(g, &r.other));
+    }
     for t in &g.truncated {
         let _ = writeln!(out, "truncated: {t}");
     }
