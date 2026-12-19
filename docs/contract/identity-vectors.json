@@ -1,0 +1,77 @@
+[
+ {
+  "domain": "wai.source_record.v1",
+  "parts": [
+   "550e8400-e29b-41d4-a716-446655440000",
+   "gen-1",
+   42,
+   "line"
+  ],
+  "key": "eb77080d3dea680a6c90fad7fff8c59a4e9f45029ebe9a275fb59becc4bd347c"
+ },
+ {
+  "domain": "wai.source_record.v1",
+  "parts": [
+   "550e8400-e29b-41d4-a716-446655440000",
+   "gen-1",
+   43,
+   "line"
+  ],
+  "key": "8b0c8f3bc2195ac4e48ec6c2434eb515e5f4ff07b4b88daeb0f7b82d9b159b93"
+ },
+ {
+  "domain": "wai.source_record.v1",
+  "parts": [
+   "550e8400-e29b-41d4-a716-446655440000",
+   "gen-2",
+   42,
+   "line"
+  ],
+  "key": "09797902de79153a5092179aad6417802833790539578cae08f83d9182854f6a"
+ },
+ {
+  "domain": "wai.event.v1",
+  "parts": [
+   "rec-A",
+   "tool-use:call_1",
+   1
+  ],
+  "key": "6fcedcaafb8f3b43cb8368ffb14926dd1dba575aaea8216c4d8066e94f9e658b"
+ },
+ {
+  "domain": "wai.event.v1",
+  "parts": [
+   "rec-A",
+   "tool-use:call_1",
+   2
+  ],
+  "key": "3bcb12412a84f308582a7e4178f1935923de52d2795c6f0133c7c810730ab784"
+ },
+ {
+  "domain": "wai.event.v1",
+  "parts": [
+   "rec-A",
+   "tool-use:call_2",
+   1
+  ],
+  "key": "f90ab6f9bf7abcecf5cf5d2d94dbebcc2700dcd0efd88fc01c803cfece3a750d"
+ },
+ {
+  "domain": "wai.event.v1",
+  "parts": [
+   "rec-A",
+   null,
+   1
+  ],
+  "key": "b5b1cfb8a218559294c542dbecfbe1ae7c3817d9cafdd602e4d9c0a3c875ebb9"
+ },
+ {
+  "domain": "wai.event.v1",
+  "parts": [
+   "rec-A",
+   "",
+   1
+  ],
+  "key": "09d7bb20f62f8ddb3d9a3340b798e2a817ab8f04d55b1026e74f3ae10ec4c062"
+ }
+]
