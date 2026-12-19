@@ -23,6 +23,10 @@ wai changes             # or: wai tui, wai sessions, wai changes --json
 
 Research evidence behind the design: `research/`. Frozen minimal contract: `docs/contract/`.
 
+## Search
+
+`wai search "token refresh" --kind prompt --from 2026-12-01` searches retained evidence with SQLite FTS5. See `docs/search.md`.
+
 ## License and support
 
 MIT, see `LICENSE`. Supported platforms and tested versions: `docs/support-matrix.md`. Release-gate status: `docs/release-gate.md`.

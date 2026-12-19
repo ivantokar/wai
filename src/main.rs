@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use wai::ingest::{self, Provider};
-use wai::{git, provenance, render, storage, Result};
+use wai::{git, provenance, render, search, storage, Result};
 
 #[derive(Parser)]
 #[command(name = "wai", version, about = "See why the code changed")]
@@ -76,6 +76,39 @@ enum Cmd {
         /// inspect every registered member of this group (independent comparisons, labeled)
         #[arg(long)]
         group: Option<String>,
+    },
+    /// Search retained evidence (prompts, agent statements, commands, paths, patches) with SQLite FTS5.
+    /// Scope is the current registered checkout, or `--group`. Matching is lexical: an empty result
+    /// means no match in retained evidence, not that something never happened.
+    Search {
+        /// terms (all must match); "quoted text" matches a phrase. Never raw FTS syntax
+        query: Vec<String>,
+        #[arg(long)]
+        group: Option<String>,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        /// repository-relative file or directory
+        #[arg(long)]
+        file: Option<String>,
+        /// prompt | agent | command | path | patch
+        #[arg(long)]
+        kind: Option<String>,
+        /// YYYY-MM-DD or UTC timestamp (events without a known time are excluded and counted)
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// rebuild the index of the searched checkouts from retained events first
+        #[arg(long)]
+        reindex: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Manage logical project groups (never register or delete repositories)
     Group {
@@ -264,6 +297,62 @@ fn run() -> Result<()> {
                     for (n, members) in store.groups()? {
                         println!("{n}: {} member(s)", members.len());
                     }
+                }
+            }
+        }
+        Cmd::Search { query, group, provider, session, file, kind, from, to, limit, offset, reindex, json } => {
+            let (mut store, scope): (storage::Store, Vec<(String, PathBuf)>) = match &group {
+                Some(g) => {
+                    let store = storage::Store::open(&storage::data_root()?)?;
+                    let members = store.group_worktrees(g)?.into_iter().map(|(_, wt, top)| (wt, top)).collect();
+                    (store, members)
+                }
+                None => {
+                    let (store, wt, top) = open_scope(&cwd)?;
+                    (store, vec![(wt, top)])
+                }
+            };
+            let ids: Vec<String> = scope.iter().map(|(w, _)| w.clone()).collect();
+            if reindex {
+                store.rebuild_index(&ids)?;
+            } else {
+                store.index_pending(&ids)?;
+            }
+            let q = search::Query { text: query.join(" "), provider, session, file, field: kind, from, to, limit, offset };
+            let page = store.search(&ids, &q)?;
+            let label = |wt: &str| scope.iter().find(|(w, _)| w == wt).map(|(_, t)| t.to_string_lossy().into_owned()).unwrap_or_default();
+            if json {
+                let mut v = serde_json::to_value(&page).map_err(|e| wai::Error::Invalid(e.to_string()))?;
+                for h in v["hits"].as_array_mut().into_iter().flatten() {
+                    let wt = h["worktree_id"].as_str().unwrap_or("").to_string();
+                    h["worktree"] = serde_json::Value::String(label(&wt));
+                }
+                println!("{}", serde_json::to_string_pretty(&v).map_err(|e| wai::Error::Invalid(e.to_string()))?);
+            } else {
+                for h in &page.hits {
+                    let wt = if group.is_some() { format!(" {}", render::inline(&label(&h.worktree_id))) } else { String::new() };
+                    println!(
+                        "[{}] {} {} {}{}{}",
+                        h.field,
+                        h.provider.as_deref().unwrap_or("?"),
+                        render::inline(h.session.as_deref().map(|s| &s[..s.len().min(8)]).unwrap_or("?")),
+                        h.occurred_at.as_deref().unwrap_or("time unknown"),
+                        h.path.as_deref().map(|p| format!(" {}", render::inline(p))).unwrap_or_default(),
+                        wt
+                    );
+                    println!("    {}", render::inline(&h.snippet.replace(['\n', '\r', '\t'], " ")));
+                }
+                if page.hits.is_empty() {
+                    println!("no match in retained evidence (this does not prove the event never occurred)");
+                }
+                if page.more {
+                    println!("more results: --offset {}", page.offset + page.limit);
+                }
+                if page.unknown_time_excluded > 0 {
+                    println!("{} match(es) without a known time were excluded by the date filter", page.unknown_time_excluded);
+                }
+                if page.coverage.pending_events > 0 {
+                    println!("index incomplete: {} of {} retained events not searchable yet", page.coverage.pending_events, page.coverage.retained_events);
                 }
             }
         }

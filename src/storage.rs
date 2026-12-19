@@ -91,10 +91,28 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         payload TEXT NOT NULL CHECK (json_valid(payload))
     );
     ",
+), (
+    4,
+    "
+    -- Historical search (issue #10 section 6): a derived projection over already retained, already
+    -- redacted events. Every event is marked indexed (even when it yields no document) so coverage is
+    -- exact; rows are purged with their worktree and never rebuilt from provider history.
+    CREATE TABLE search_indexed (
+        event_key TEXT PRIMARY KEY,
+        worktree_id TEXT NOT NULL
+    );
+    CREATE INDEX search_indexed_worktree ON search_indexed(worktree_id);
+    CREATE VIRTUAL TABLE search_fts USING fts5(
+        text,
+        event_key UNINDEXED, worktree_id UNINDEXED, field UNINDEXED, provider UNINDEXED,
+        session UNINDEXED, path UNINDEXED, occurred_at UNINDEXED,
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+    ",
 )];
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 /// Default private data root; `WAI_DATA_ROOT` overrides (tests, portability).
@@ -492,7 +510,7 @@ impl Store {
     }
 
     pub fn count(&self, table: &str) -> Result<i64> {
-        const TABLES: &[&str] = &["projects", "worktrees", "source_streams", "source_records", "events", "artifacts", "source_checkpoints", "inbox"];
+        const TABLES: &[&str] = &["projects", "worktrees", "source_streams", "source_records", "events", "artifacts", "source_checkpoints", "inbox", "search_indexed", "search_fts"];
         if !TABLES.contains(&table) {
             return Err(Error::Invalid(format!("unknown table {table}")));
         }
@@ -511,6 +529,8 @@ impl Store {
         tx.execute("DELETE FROM source_records WHERE worktree_id=?1", [worktree_id])?;
         tx.execute("DELETE FROM artifacts WHERE worktree_id=?1", [worktree_id])?;
         tx.execute("DELETE FROM inbox WHERE worktree_id=?1", [worktree_id])?;
+        tx.execute("DELETE FROM search_fts WHERE worktree_id=?1", [worktree_id])?;
+        tx.execute("DELETE FROM search_indexed WHERE worktree_id=?1", [worktree_id])?;
         tx.execute(
             "UPDATE worktrees SET authorization_generation = authorization_generation + 1, collect_history = 0, live_capture = 0 WHERE id=?1",
             [worktree_id],
