@@ -74,6 +74,25 @@ enum Cmd {
         #[command(subcommand)]
         cmd: GroupCmd,
     },
+    /// Stop all new collection for this checkout (history import and live capture) without deleting anything
+    Pause,
+    /// Resume collection for this checkout
+    Resume,
+    /// Turn historical import on or off for this checkout (independent of live capture)
+    History {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Delete everything collected for this checkout and disable collection until re-enabled (keeps registration)
+    Clear {
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Unregister this checkout and delete everything collected for it
+    Remove {
+        #[arg(long)]
+        yes: bool,
+    },
     /// Hook entry point (called by the agent): stores a bounded record, always answers neutrally
     Capture {
         #[arg(long)]
@@ -156,6 +175,23 @@ fn run() -> Result<()> {
         Some(d) => d,
         None => std::env::current_dir()?,
     };
+    if matches!(cli.cmd, Cmd::Pause | Cmd::Resume | Cmd::History { .. } | Cmd::Clear { .. } | Cmd::Remove { .. }) {
+        let loc = git::locate(&cwd)?;
+        let mut store = storage::Store::open(&storage::data_root()?)?;
+        let reg = store.register(&loc, false).map_err(|_| wai::Error::Invalid(format!("{} is not registered", loc.toplevel.display())))?;
+        let w = &reg.worktree_id;
+        match cli.cmd {
+            Cmd::Pause => store.set_paused(w, true)?,
+            Cmd::Resume => store.set_paused(w, false)?,
+            Cmd::History { state } => store.set_collect_history(w, state == "on")?,
+            Cmd::Clear { yes } | Cmd::Remove { yes } if !yes => return Err(wai::Error::Invalid("this deletes collected data; re-run with --yes".into())),
+            Cmd::Clear { .. } => store.clear_worktree(w)?,
+            Cmd::Remove { .. } => store.remove_worktree(w)?,
+            _ => unreachable!(),
+        }
+        println!("ok");
+        return Ok(());
+    }
     match cli.cmd {
         Cmd::Register { yes } => {
             let loc = git::locate(&cwd)?;
@@ -169,8 +205,12 @@ fn run() -> Result<()> {
         }
         Cmd::Status => {
             let store = storage::Store::open(&storage::data_root()?)?;
-            for (wid, pid, top) in store.list_worktrees()? {
-                println!("{wid}\t{pid}\t{}", String::from_utf8_lossy(&top));
+            for sc in store.scope_status()? {
+                println!(
+                    "{}  history:{} live:{} paused:{}  events:{} pending:{}",
+                    sc.toplevel.display(), if sc.history { "on" } else { "off" }, if sc.live { "on" } else { "off" },
+                    if sc.paused { "yes" } else { "no" }, sc.events, sc.pending
+                );
             }
         }
         Cmd::Group { cmd } => {
@@ -225,6 +265,8 @@ fn run() -> Result<()> {
                 print!("{}", render::changes(&c));
             }
         }
+        Cmd::Pause | Cmd::Resume => unreachable!("handled in lifecycle"),
+        Cmd::History { .. } | Cmd::Clear { .. } | Cmd::Remove { .. } => unreachable!("handled in lifecycle"),
         Cmd::Capture { provider } => {
             // Never fail or block the agent: any problem is swallowed and the response stays neutral.
             use std::io::Read;

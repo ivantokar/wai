@@ -36,8 +36,18 @@ pub fn capture(root: &Path, provider: Provider, stdin: &[u8]) -> Outcome {
         Ok(None) => return Outcome::Ignored("unauthorized_scope"),
         Err(e) => return Outcome::Dropped(e.to_string()),
     };
+    let mut env = env;
+    let n = crate::redact::scrub_value(&mut env, None);
+    if n > 0 {
+        env["redactions"] = Value::from(n as u64);
+    }
     let payload = env.to_string();
     let cid: String = Sha256::digest(format!("{}\0{}", provider.name(), payload).as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    match store.inbox_len() {
+        Ok(n) if n >= MAX_INBOX => return Outcome::Ignored("inbox_full"),
+        Err(e) => return Outcome::Dropped(e.to_string()),
+        _ => {}
+    }
     match store.inbox_insert(&cid, provider.name(), &wt, generation, &payload) {
         Ok(true) => Outcome::Stored,
         Ok(false) => Outcome::Duplicate,
@@ -46,6 +56,9 @@ pub fn capture(root: &Path, provider: Provider, stdin: &[u8]) -> Outcome {
 }
 
 /// Neutral hook response: never blocks, never alters the agent's decision.
+/// Bound on undrained captures; further hooks are ignored (never blocking the agent) until drained.
+pub const MAX_INBOX: i64 = 10_000;
+
 pub const NEUTRAL_RESPONSE: &str = "{}";
 
 /// Move pending inbox rows into the evidence store. Each row is ingested and deleted in one transaction.
@@ -61,6 +74,10 @@ pub fn drain(store: &mut Store, limit: usize) -> Result<usize> {
             .iter()
             .map(|e| {
                 let mut p = e.payload.clone();
+                let n = crate::redact::scrub_value(&mut p, None);
+                if n > 0 {
+                    p["redactions"] = Value::from(n as u64);
+                }
                 if let Some(t) = &top {
                     add_relative_paths(&mut p, t);
                 }

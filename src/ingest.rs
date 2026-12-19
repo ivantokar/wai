@@ -160,6 +160,10 @@ pub fn import_file(store: &mut Store, provider: Provider, path: &Path) -> Result
             .map(|e| {
                 let mut p = e.payload.clone();
                 p["provider"] = Value::String(provider.name().to_string());
+                let n = crate::redact::scrub_value(&mut p, None);
+                if n > 0 {
+                    p["redactions"] = Value::from(n as u64);
+                }
                 if let Some(t) = &top {
                     add_relative_paths(&mut p, t);
                 }

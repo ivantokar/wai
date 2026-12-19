@@ -496,15 +496,67 @@ impl Store {
         Ok(self.conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?)
     }
 
-    /// Remove all collected content for a worktree (cascades records/events/artifacts) and bump its authorization generation.
+    /// Remove all collected content for a worktree and **disable** further collection until the user
+    /// explicitly re-enables it. Checkpoints of the affected streams are removed too, so a later
+    /// explicit re-import is complete rather than silently resuming past purged records.
     pub fn clear_worktree(&mut self, worktree_id: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM source_checkpoints WHERE stream_id IN (SELECT DISTINCT stream_id FROM source_records WHERE worktree_id=?1)",
+            [worktree_id],
+        )?;
         tx.execute("DELETE FROM source_records WHERE worktree_id=?1", [worktree_id])?;
         tx.execute("DELETE FROM artifacts WHERE worktree_id=?1", [worktree_id])?;
         tx.execute("DELETE FROM inbox WHERE worktree_id=?1", [worktree_id])?;
-        tx.execute("UPDATE worktrees SET authorization_generation = authorization_generation + 1 WHERE id=?1", [worktree_id])?;
+        tx.execute(
+            "UPDATE worktrees SET authorization_generation = authorization_generation + 1, collect_history = 0, live_capture = 0 WHERE id=?1",
+            [worktree_id],
+        )?;
+        tx.execute("DELETE FROM source_streams WHERE id NOT IN (SELECT stream_id FROM source_records)", [])?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn set_paused(&mut self, worktree_id: &str, paused: bool) -> Result<()> {
+        self.conn.execute("UPDATE worktrees SET paused = ?2 WHERE id = ?1", params![worktree_id, paused as i64])?;
+        Ok(())
+    }
+
+    pub fn set_collect_history(&mut self, worktree_id: &str, on: bool) -> Result<()> {
+        self.conn.execute("UPDATE worktrees SET collect_history = ?2 WHERE id = ?1", params![worktree_id, on as i64])?;
+        Ok(())
+    }
+
+    /// Unregister a checkout and delete everything collected for it. The project is removed with
+    /// its last worktree. Group membership of a removed project disappears; groups remain.
+    pub fn remove_worktree(&mut self, worktree_id: &str) -> Result<()> {
+        self.clear_worktree(worktree_id)?;
+        let tx = self.conn.transaction()?;
+        let project: Option<String> = tx.query_row("SELECT project_id FROM worktrees WHERE id=?1", [worktree_id], |r| r.get(0)).optional()?;
+        tx.execute("DELETE FROM worktrees WHERE id=?1", [worktree_id])?;
+        if let Some(p) = project {
+            tx.execute("DELETE FROM projects WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM worktrees WHERE project_id=?1)", [p])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn inbox_len(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM inbox", [], |r| r.get(0))?)
+    }
+
+    /// Per-worktree state for `wai status`: (worktree id, toplevel, paused, history, live, events, pending inbox).
+    pub fn scope_status(&self) -> Result<Vec<ScopeStatus>> {
+        let mut st = self.conn.prepare(
+            "SELECT w.id, w.toplevel, w.paused, w.collect_history, w.live_capture,
+               (SELECT COUNT(*) FROM events e JOIN source_records r ON r.key=e.record_key WHERE r.worktree_id=w.id),
+               (SELECT COUNT(*) FROM inbox i WHERE i.worktree_id=w.id)
+             FROM worktrees w ORDER BY w.rowid",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(ScopeStatus { worktree_id: r.get(0)?, toplevel: bytes_path(r.get(1)?), paused: r.get::<_, i64>(2)? != 0, history: r.get::<_, i64>(3)? != 0, live: r.get::<_, i64>(4)? != 0, events: r.get(5)?, pending: r.get(6)? })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 }
 
@@ -523,6 +575,17 @@ pub struct InboxRow {
     pub provider: String,
     pub worktree_id: String,
     pub payload: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScopeStatus {
+    pub worktree_id: String,
+    pub toplevel: PathBuf,
+    pub paused: bool,
+    pub history: bool,
+    pub live: bool,
+    pub events: i64,
+    pub pending: i64,
 }
 
 pub struct EventInput<'a> {

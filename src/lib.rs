@@ -5,6 +5,7 @@ pub mod git;
 pub mod identity;
 pub mod ingest;
 pub mod provenance;
+pub mod redact;
 pub mod render;
 pub mod storage;
 pub mod tui;
