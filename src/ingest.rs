@@ -114,6 +114,7 @@ pub fn import_file(store: &mut Store, provider: Provider, path: &Path) -> Result
         // Carried state (cwd/turn) is rebuilt from the stream's earlier records without re-storing them.
         replay_state(provider, path, start_offset, &mut cx, &mut cl)?;
     }
+    let mut anchor_file = File::open(path)?;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -172,8 +173,7 @@ pub fn import_file(store: &mut Store, provider: Provider, path: &Path) -> Result
             .collect();
         let anchor = {
             // checkpoint anchor covers the bytes up to and including this record
-            let mut f2 = File::open(path)?;
-            anchor_window(&mut f2, offset)?
+            anchor_window(&mut anchor_file, offset)?
         };
         let events: Vec<EventInput> = parsed
             .events
