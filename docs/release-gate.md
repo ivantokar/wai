@@ -1,6 +1,6 @@
 # M3 release gate — status (not a release)
 
-Evidence is automated tests in `tests/` (run `cargo test`; last full run: 60 tests, 0 failed) unless noted. "Partial" means the criterion is met only in the stated respect. No supported-platform or performance claim is made; see "Open before release".
+Evidence is automated tests in `tests/` (run `cargo test`; last full run: 61 tests, 0 failed) unless noted. "Partial" means the criterion is met only in the stated respect. No supported-platform or performance claim is made; see "Open before release".
 
 | AC | Status | Evidence / gap |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ Evidence is automated tests in `tests/` (run `cargo test`; last full run: 60 tes
 | 12 groups incl. new candidates | partial | groups, labels, independent comparisons, removal keeps history (`m2_2`); folder discovery of new candidates not implemented |
 | 13 unknown repo / revoked scope | pass | `m2_3`, `m2_4` (scope check per call, generation on inbox rows) |
 | 14 hook+importer overlap, crash | pass | overlap/concurrency (`m2_3`); SIGKILL during a 6,000-record import, retry equals the uninterrupted result (`m3_crash`); crash around inbox ack relies on the same per-record transaction, not separately killed |
-| 15 malformed/growing/rotated/oversize/credentials | partial | all tested except true rotation (truncation/anchor mismatch → new generation is tested); redaction best-effort |
+| 15 malformed/growing/rotated/oversize/credentials | pass | growing, truncated, rotated to a larger different file (`m3_gate`), malformed, oversize, credentials; redaction is best-effort, not a guarantee |
 | 16 clear/remove | pass | `m2_4`; no derived caches/indexes exist yet (FTS is P1) |
 | 17 hostile config/filenames/transcripts | partial | repo-local hostile config (fsmonitor/external diff) and hostile names tested; clean/smudge filters, hostile global config, lazy fetch NOT proven (see `research/m0.2`) |
 | 18 TUI states | partial | empty/large/tiny terminal via in-memory backend; no interactive terminal-restore test, no 'large import' timing |

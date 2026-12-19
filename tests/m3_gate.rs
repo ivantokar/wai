@@ -132,3 +132,22 @@ fn ac09_core_has_no_network_or_model_dependency() {
         assert!(!manifest.contains(banned), "{banned} must not be a dependency of the P0 core");
     }
 }
+
+#[test]
+fn ac15_rotation_to_a_larger_different_file_starts_a_new_generation() {
+    let (_g, top) = repo();
+    let mut s = Store::open_in_memory().unwrap();
+    s.register(&git::locate(&top).unwrap(), true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("rot.jsonl");
+    let rec = |id: &str, text: &str| format!("{{\"type\":\"user\",\"cwd\":{:?},\"uuid\":\"{id}\",\"sessionId\":\"s\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n", top);
+    fs::write(&f, format!("{}{}", rec("a1", "first file one"), rec("a2", "first file two"))).unwrap();
+    import_file(&mut s, Provider::Claude, &f).unwrap();
+    // rotated: same path, entirely different and LARGER content (so size alone cannot reveal it)
+    fs::write(&f, format!("{}{}{}", rec("b1", "second file one"), rec("b2", "second file two"), rec("b3", "second file three"))).unwrap();
+    let r = import_file(&mut s, Provider::Claude, &f).unwrap();
+    assert!(r.generation_reset, "anchor mismatch must be detected");
+    assert_eq!(r.records_seen, 3, "the new generation is read from the start");
+    let all: String = s.event_rows(None).unwrap().into_iter().map(|r| r.2).collect();
+    assert!(all.contains("first file one") && all.contains("second file three"), "earlier observations are preserved, not overwritten");
+}
