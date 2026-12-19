@@ -1,6 +1,6 @@
 # M3 release gate — status (not a release)
 
-Evidence is automated tests in `tests/` (run `cargo test`; one run: 70+ tests) unless noted. "Partial" means the criterion is met only in the stated respect. No supported-platform or performance claim is made; see "Open before release".
+Evidence is automated tests in `tests/` (run `cargo test`; last full run: 59 tests, 0 failed) unless noted. "Partial" means the criterion is met only in the stated respect. No supported-platform or performance claim is made; see "Open before release".
 
 | AC | Status | Evidence / gap |
 | --- | --- | --- |
