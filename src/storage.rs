@@ -63,6 +63,19 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         anchor TEXT NOT NULL
     );
     ",
+), (
+    2,
+    "
+    CREATE TABLE project_groups (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(name) BETWEEN 1 AND 120)
+    );
+    CREATE TABLE project_group_members (
+        group_id TEXT NOT NULL REFERENCES project_groups(id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        PRIMARY KEY (group_id, project_id)
+    );
+    ",
 )];
 
 pub struct Store {
@@ -203,6 +216,78 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(Registration { project_id, worktree_id, newly_registered: true })
+    }
+
+    /// Create a logical group. Groups do not own repositories or history.
+    pub fn create_group(&mut self, name: &str) -> Result<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::Invalid("group name must not be empty".into()));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.conn
+            .execute("INSERT INTO project_groups(id, name) VALUES (?1, ?2)", params![id, name])
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => Error::Invalid(format!("group '{name}' already exists")),
+                other => other.into(),
+            })?;
+        Ok(id)
+    }
+
+    fn group_id(&self, name: &str) -> Result<String> {
+        self.conn
+            .query_row("SELECT id FROM project_groups WHERE name = ?1", [name.trim()], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| Error::Invalid(format!("no group named '{name}'")))
+    }
+
+    /// Delete only the group and its membership links; projects, worktrees and history are kept.
+    pub fn delete_group(&mut self, name: &str) -> Result<()> {
+        let id = self.group_id(name)?;
+        self.conn.execute("DELETE FROM project_groups WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn add_to_group(&mut self, name: &str, project_id: &str) -> Result<bool> {
+        let gid = self.group_id(name)?;
+        Ok(self.conn.execute("INSERT INTO project_group_members(group_id, project_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING", params![gid, project_id])? == 1)
+    }
+
+    pub fn remove_from_group(&mut self, name: &str, project_id: &str) -> Result<bool> {
+        let gid = self.group_id(name)?;
+        Ok(self.conn.execute("DELETE FROM project_group_members WHERE group_id = ?1 AND project_id = ?2", params![gid, project_id])? == 1)
+    }
+
+    /// (group name, member project ids), names sorted.
+    pub fn groups(&self) -> Result<Vec<(String, Vec<String>)>> {
+        let mut st = self.conn.prepare(
+            "SELECT g.name, m.project_id FROM project_groups g LEFT JOIN project_group_members m ON m.group_id = g.id ORDER BY g.name COLLATE NOCASE, m.project_id",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for r in rows {
+            let (n, p) = r?;
+            match out.last_mut() {
+                Some(l) if l.0 == n => l.1.extend(p),
+                _ => out.push((n, p.into_iter().collect())),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Registered worktrees of all member projects: (project id, worktree id, toplevel).
+    pub fn group_worktrees(&self, name: &str) -> Result<Vec<(String, String, PathBuf)>> {
+        let gid = self.group_id(name)?;
+        let mut st = self.conn.prepare(
+            "SELECT w.project_id, w.id, w.toplevel FROM worktrees w JOIN project_group_members m ON m.project_id = w.project_id WHERE m.group_id = ?1 ORDER BY w.toplevel",
+        )?;
+        let rows = st.query_map([gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (p, w, t) = r?;
+            out.push((p, w, bytes_path(t)));
+        }
+        Ok(out)
     }
 
     pub fn list_worktrees(&self) -> Result<Vec<(String, String, Vec<u8>)>> {

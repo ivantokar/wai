@@ -43,8 +43,8 @@ fn identity_vectors_match_contract() {
 #[test]
 fn migrations_are_versioned_and_idempotent() {
     let d = tempfile::tempdir().unwrap();
-    assert_eq!(Store::open(d.path()).unwrap().schema_version().unwrap(), 1);
-    assert_eq!(Store::open(d.path()).unwrap().schema_version().unwrap(), 1);
+    assert_eq!(Store::open(d.path()).unwrap().schema_version().unwrap(), 2);
+    assert_eq!(Store::open(d.path()).unwrap().schema_version().unwrap(), 2);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

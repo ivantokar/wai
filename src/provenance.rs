@@ -389,6 +389,7 @@ pub fn inspect(store: &Store, worktree_id: &str, top: &Path) -> Result<Compariso
     let reported = collect_reported(&events);
     let mut h = Sha256::new();
     let head = git::run(top, &["rev-parse", "--verify", "-q", "HEAD"]).unwrap_or_default();
+    h.update(top.as_os_str().as_encoded_bytes());
     h.update(&head);
     let mut files = Vec::new();
     for (side, extra) in [(Side::Staged, Some("--cached")), (Side::Unstaged, None)] {

@@ -14,6 +14,17 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum GroupCmd {
+    Create { name: String },
+    /// Delete the group only; repositories and history are kept
+    Delete { name: String },
+    /// Add the (already registered) checkout in -C/cwd to the group
+    Add { name: String },
+    Remove { name: String },
+    List,
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Register the current Git checkout (requires --yes; never implicit)
     Register {
@@ -27,6 +38,14 @@ enum Cmd {
         /// machine-readable output
         #[arg(long)]
         json: bool,
+        /// inspect every registered member of this group (independent comparisons, labeled)
+        #[arg(long)]
+        group: Option<String>,
+    },
+    /// Manage logical project groups (never register or delete repositories)
+    Group {
+        #[command(subcommand)]
+        cmd: GroupCmd,
     },
     /// Interactive view of changes and their evidence
     Tui,
@@ -49,6 +68,15 @@ fn open_scope(cwd: &std::path::Path) -> Result<(storage::Store, String, PathBuf)
     let mut store = storage::Store::open(&storage::data_root()?)?;
     let reg = store.register(&loc, false).map_err(|_| wai::Error::Invalid(format!("{} is not registered; run `wai register --yes`", loc.toplevel.display())))?;
     Ok((store, reg.worktree_id, loc.toplevel))
+}
+
+/// Project id of an already registered checkout; never registers.
+fn project_of(store: &mut storage::Store, cwd: &std::path::Path) -> Result<String> {
+    let loc = git::locate(cwd)?;
+    store
+        .register(&loc, false)
+        .map(|r| r.project_id)
+        .map_err(|_| wai::Error::Invalid(format!("{} is not registered; run `wai register --yes`", loc.toplevel.display())))
 }
 
 fn run_tui(mut app: wai::tui::App) -> Result<()> {
@@ -103,7 +131,50 @@ fn run() -> Result<()> {
                 println!("{wid}\t{pid}\t{}", String::from_utf8_lossy(&top));
             }
         }
-        Cmd::Changes { json } => {
+        Cmd::Group { cmd } => {
+            let mut store = storage::Store::open(&storage::data_root()?)?;
+            match cmd {
+                GroupCmd::Create { name } => {
+                    store.create_group(&name)?;
+                    println!("created group {name}");
+                }
+                GroupCmd::Delete { name } => {
+                    store.delete_group(&name)?;
+                    println!("deleted group {name} (repositories and history kept)");
+                }
+                GroupCmd::Add { name } => {
+                    let pid = project_of(&mut store, &cwd)?;
+                    println!("{}", if store.add_to_group(&name, &pid)? { "added" } else { "already a member" });
+                }
+                GroupCmd::Remove { name } => {
+                    let pid = project_of(&mut store, &cwd)?;
+                    println!("{}", if store.remove_from_group(&name, &pid)? { "removed" } else { "was not a member" });
+                }
+                GroupCmd::List => {
+                    for (n, members) in store.groups()? {
+                        println!("{n}: {} member(s)", members.len());
+                    }
+                }
+            }
+        }
+        Cmd::Changes { json, group: Some(g) } => {
+            let store = storage::Store::open(&storage::data_root()?)?;
+            let mut all = Vec::new();
+            for (_, wt, top) in store.group_worktrees(&g)? {
+                let c = provenance::inspect(&store, &wt, &top)?;
+                all.push((top, c));
+            }
+            if json {
+                let v: Vec<_> = all.iter().map(|(t, c)| serde_json::json!({"worktree": t.to_string_lossy(), "comparison": c})).collect();
+                println!("{}", serde_json::to_string_pretty(&v).map_err(|e| wai::Error::Invalid(e.to_string()))?);
+            } else {
+                for (top, c) in &all {
+                    println!("== {} ==", render::safe(&top.to_string_lossy()));
+                    print!("{}", render::changes(c));
+                }
+            }
+        }
+        Cmd::Changes { json, group: None } => {
             let (store, wt, top) = open_scope(&cwd)?;
             let c = provenance::inspect(&store, &wt, &top)?;
             if json {
