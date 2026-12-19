@@ -27,6 +27,10 @@ Research evidence behind the design: `research/`. Frozen minimal contract: `docs
 
 `wai search "token refresh" --kind prompt --from 2026-12-01` searches retained evidence with SQLite FTS5. In the TUI press Ctrl+F. See `docs/search.md`.
 
+## Evidence graph
+
+`wai graph --file src/lib.rs --hunk 1` shows what the evidence does and does not link to a change, with each relation's own status. See `docs/graph.md`.
+
 ## License and support
 
 MIT, see `LICENSE`. Supported platforms and tested versions: `docs/support-matrix.md`. Release-gate status: `docs/release-gate.md`.

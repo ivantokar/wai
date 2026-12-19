@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use wai::ingest::{self, Provider};
-use wai::{git, provenance, render, search, storage, Result};
+use wai::{git, graph, provenance, render, search, storage, Result};
 
 #[derive(Parser)]
 #[command(name = "wai", version, about = "See why the code changed")]
@@ -112,6 +112,22 @@ enum Cmd {
         /// open the interactive search screen with this query (current checkout only)
         #[arg(long)]
         tui: bool,
+    },
+    /// Explore the evidence around a change or a recorded event as a bounded relation tree.
+    /// Start from a file (`--file`, optionally `--hunk N`, 1-based) or an event (`--event KEY`, a
+    /// prefix of at least 8 characters as printed by `wai search`). Edges keep their own status;
+    /// traversal never upgrades inferred evidence, and no verification or causal link is invented.
+    Graph {
+        #[arg(long, conflicts_with = "event")]
+        file: Option<String>,
+        #[arg(long, requires = "file")]
+        hunk: Option<usize>,
+        #[arg(long)]
+        event: Option<String>,
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
+        #[arg(long)]
+        json: bool,
     },
     /// Manage logical project groups (never register or delete repositories)
     Group {
@@ -361,13 +377,14 @@ fn run() -> Result<()> {
                 for h in &page.hits {
                     let wt = if group.is_some() { format!(" {}", render::inline(&label(&h.worktree_id))) } else { String::new() };
                     println!(
-                        "[{}] {} {} {}{}{}",
+                        "[{}] {} {} {}{}{} event:{}",
                         h.field,
                         h.provider.as_deref().unwrap_or("?"),
                         render::inline(h.session.as_deref().map(|s| &s[..s.len().min(8)]).unwrap_or("?")),
                         h.occurred_at.as_deref().unwrap_or("time unknown"),
                         h.path.as_deref().map(|p| format!(" {}", render::inline(p))).unwrap_or_default(),
-                        wt
+                        wt,
+                        &h.event_key[..h.event_key.len().min(12)]
                     );
                     println!("    {}", render::inline(&h.snippet.replace(['\n', '\r', '\t'], " ")));
                 }
@@ -383,6 +400,26 @@ fn run() -> Result<()> {
                 if page.coverage.pending_events > 0 {
                     println!("index incomplete: {} of {} retained events not searchable yet", page.coverage.pending_events, page.coverage.retained_events);
                 }
+            }
+        }
+        Cmd::Graph { file, hunk, event, depth, json } => {
+            let (store, wt, top) = open_scope(&cwd)?;
+            let cmp = provenance::inspect(&store, &wt, &top)?;
+            let events = store.events_detailed(&wt)?;
+            let root = match (file, event) {
+                (Some(path), None) => match hunk {
+                    Some(0) => return Err(wai::Error::Invalid("--hunk is 1-based".into())),
+                    Some(n) => graph::Root::Hunk { path, index: n - 1 },
+                    None => graph::Root::File { path },
+                },
+                (None, Some(key)) => graph::Root::Event { key },
+                _ => return Err(wai::Error::Invalid("give --file PATH [--hunk N] or --event KEY".into())),
+            };
+            let g = graph::explore(&events, &cmp, &top, root, depth)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&g).map_err(|e| wai::Error::Invalid(e.to_string()))?);
+            } else {
+                print!("{}", graph::render(&g));
             }
         }
         Cmd::Changes { json, group: Some(g) } => {

@@ -2,6 +2,7 @@
 pub mod adapters;
 pub mod capture;
 pub mod git;
+pub mod graph;
 pub mod identity;
 pub mod ingest;
 pub mod provenance;
