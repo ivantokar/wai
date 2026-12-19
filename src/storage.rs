@@ -300,6 +300,19 @@ impl Store {
             .optional()?)
     }
 
+    /// All events of a worktree with their stream position, in stream order.
+    pub fn events_detailed(&self, worktree_id: &str) -> Result<Vec<EventRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT e.key, e.kind, r.stream_id, r.ordinal, e.payload FROM events e JOIN source_records r ON r.key=e.record_key
+             WHERE r.worktree_id=?1 ORDER BY r.stream_id, r.ordinal, e.rowid",
+        )?;
+        let rows = st.query_map([worktree_id], |r| {
+            let payload: String = r.get(4)?;
+            Ok(EventRow { key: r.get(0)?, kind: r.get(1)?, stream_id: r.get(2)?, ordinal: r.get::<_, i64>(3)? as u64, payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null) })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Event kinds in storage order, for tests and `wai events`.
     pub fn event_rows(&self, worktree_id: Option<&str>) -> Result<Vec<(String, String, String)>> {
         let mut st = self.conn.prepare(
@@ -327,6 +340,15 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct EventRow {
+    pub key: String,
+    pub kind: String,
+    pub stream_id: String,
+    pub ordinal: u64,
+    pub payload: serde_json::Value,
 }
 
 pub struct EventInput<'a> {

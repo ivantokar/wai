@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use wai::ingest::{self, Provider};
-use wai::{git, storage, Result};
+use wai::{git, provenance, render, storage, Result};
 
 #[derive(Parser)]
 #[command(name = "wai", version, about = "See why the code changed")]
@@ -22,6 +22,14 @@ enum Cmd {
     },
     /// List registered checkouts
     Status,
+    /// Show current Git changes with the strongest supported evidence-qualified claims
+    Changes {
+        /// machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the recorded sessions (prompts and edit actions) for the current checkout
+    Sessions,
     /// Import existing local agent history for registered checkouts (idempotent, incremental)
     Import {
         /// codex | claude (default: both)
@@ -31,6 +39,14 @@ enum Cmd {
         #[arg(long)]
         file: Option<PathBuf>,
     },
+}
+
+/// Resolve the registered worktree for `cwd`; never registers implicitly.
+fn open_scope(cwd: &std::path::Path) -> Result<(storage::Store, String, PathBuf)> {
+    let loc = git::locate(cwd)?;
+    let mut store = storage::Store::open(&storage::data_root()?)?;
+    let reg = store.register(&loc, false).map_err(|_| wai::Error::Invalid(format!("{} is not registered; run `wai register --yes`", loc.toplevel.display())))?;
+    Ok((store, reg.worktree_id, loc.toplevel))
 }
 
 fn run() -> Result<()> {
@@ -55,6 +71,19 @@ fn run() -> Result<()> {
             for (wid, pid, top) in store.list_worktrees()? {
                 println!("{wid}\t{pid}\t{}", String::from_utf8_lossy(&top));
             }
+        }
+        Cmd::Changes { json } => {
+            let (store, wt, top) = open_scope(&cwd)?;
+            let c = provenance::inspect(&store, &wt, &top)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&c).map_err(|e| wai::Error::Invalid(e.to_string()))?);
+            } else {
+                print!("{}", render::changes(&c));
+            }
+        }
+        Cmd::Sessions => {
+            let (store, wt, _) = open_scope(&cwd)?;
+            print!("{}", render::sessions(&store.events_detailed(&wt)?));
         }
         Cmd::Import { provider, file } => {
             let mut store = storage::Store::open(&storage::data_root()?)?;

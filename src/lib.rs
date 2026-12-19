@@ -3,6 +3,8 @@ pub mod adapters;
 pub mod git;
 pub mod identity;
 pub mod ingest;
+pub mod provenance;
+pub mod render;
 pub mod storage;
 
 #[derive(Debug, thiserror::Error)]

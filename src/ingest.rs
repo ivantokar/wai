@@ -159,6 +159,7 @@ pub fn import_file(store: &mut Store, provider: Provider, path: &Path) -> Result
             .iter()
             .map(|e| {
                 let mut p = e.payload.clone();
+                p["provider"] = Value::String(provider.name().to_string());
                 if let Some(t) = &top {
                     add_relative_paths(&mut p, t);
                 }

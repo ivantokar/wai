@@ -1,0 +1,414 @@
+//! Contextual diff and deterministic provenance (issue #4, contract §3).
+//!
+//! Claims are deliberately weak: a reported patch that exactly matches a current Git change is
+//! `content_match` (observed equality) plus `current_attribution` (**inferred**, CP-03). Nothing in
+//! this module returns an observed attribution: that needs historical state evidence we did not obtain.
+use crate::storage::{EventRow, Store};
+use crate::{git, Result};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Unstaged,
+    Staged,
+    Untracked,
+}
+
+/// One contiguous change: removed/added lines with the old-file position of the first affected line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Block {
+    pub old_pos: u64,
+    pub removed: Vec<String>,
+    pub added: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Reference {
+    pub event_key: String,
+    pub kind: String,
+    pub provider: String,
+    pub native_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Claim {
+    pub claim: &'static str,
+    pub status: &'static str,
+    pub rule: &'static str,
+    pub reasons: Vec<&'static str>,
+    pub evidence: Vec<Reference>,
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HunkReport {
+    pub block: Block,
+    pub claims: Vec<Claim>,
+    /// true when no claim was supported
+    pub unknown: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Attempt {
+    pub path: String,
+    pub outcome: String,
+    pub reference: Reference,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileReport {
+    pub path: String,
+    pub side: Side,
+    pub hunks: Vec<HunkReport>,
+    pub unsupported: Option<&'static str>,
+    pub file_claims: Vec<Claim>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Comparison {
+    /// pins the result to the exact repository state it was computed from
+    pub id: String,
+    pub files: Vec<FileReport>,
+    /// edit attempts that did not take effect (denied/failed): shown, never used for attribution
+    pub attempts: Vec<Attempt>,
+}
+
+// ---------------------------------------------------------------- Git side
+
+pub fn parse_unified(text: &str) -> Vec<(String, Vec<Block>, Option<&'static str>)> {
+    let mut files: Vec<(String, Vec<Block>, Option<&'static str>)> = Vec::new();
+    let mut cur: Option<usize> = None;
+    let mut open: Option<Block> = None;
+    let mut in_hunk = false;
+    let flush = |files: &mut Vec<(String, Vec<Block>, Option<&'static str>)>, cur: Option<usize>, open: &mut Option<Block>| {
+        if let (Some(i), Some(b)) = (cur, open.take()) {
+            files[i].1.push(b);
+        }
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush(&mut files, cur, &mut open);
+            in_hunk = false;
+            let path = rest.split(" b/").last().unwrap_or(rest).to_string();
+            let unsupported = if rest.contains('"') { Some("quoted_path") } else { None };
+            files.push((path, Vec::new(), unsupported));
+            cur = Some(files.len() - 1);
+        } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+            if let Some(i) = cur {
+                files[i].2 = Some("binary");
+            }
+        } else if let Some(h) = line.strip_prefix("@@ -") {
+            flush(&mut files, cur, &mut open);
+            in_hunk = true;
+            let old = h.split(' ').next().unwrap_or("");
+            let (a, b) = old.split_once(',').map_or((old, "1"), |(a, b)| (a, b));
+            let a: u64 = a.parse().unwrap_or(0);
+            let b: u64 = b.parse().unwrap_or(1);
+            let old_pos = if b == 0 { a + 1 } else { a };
+            open = Some(Block { old_pos, removed: vec![], added: vec![] });
+        } else if in_hunk {
+            if let Some(b) = open.as_mut() {
+                if let Some(r) = line.strip_prefix('-') {
+                    b.removed.push(r.to_string());
+                } else if let Some(r) = line.strip_prefix('+') {
+                    b.added.push(r.to_string());
+                }
+            }
+        }
+    }
+    flush(&mut files, cur, &mut open);
+    files
+}
+
+/// Blocks (maximal -/+ runs) of a provider-reported unified patch (Codex) or structured hunk (Claude).
+pub fn blocks_from_lines(old_start: u64, lines: &[String]) -> Vec<Block> {
+    let mut out: Vec<Block> = Vec::new();
+    let mut old_line = old_start;
+    let mut run: Option<Block> = None;
+    for l in lines {
+        match l.chars().next() {
+            Some('-') => {
+                run.get_or_insert_with(|| Block { old_pos: old_line, removed: vec![], added: vec![] }).removed.push(l[1..].to_string());
+                old_line += 1;
+            }
+            Some('+') => {
+                run.get_or_insert_with(|| Block { old_pos: old_line, removed: vec![], added: vec![] }).added.push(l[1..].to_string());
+            }
+            Some('\\') => {}
+            _ => {
+                if let Some(b) = run.take() {
+                    out.push(b);
+                }
+                old_line += 1;
+            }
+        }
+    }
+    if let Some(b) = run {
+        out.push(b);
+    }
+    out
+}
+
+fn blocks_from_unified_text(text: &str) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut start = 1u64;
+    let mut have = false;
+    for l in text.lines() {
+        if let Some(h) = l.strip_prefix("@@ -") {
+            if have {
+                out.extend(blocks_from_lines(start, &lines));
+            }
+            lines.clear();
+            have = true;
+            let old = h.split(' ').next().unwrap_or("");
+            start = old.split(',').next().and_then(|a| a.parse().ok()).unwrap_or(1);
+        } else if have {
+            lines.push(l.to_string());
+        }
+    }
+    if have {
+        out.extend(blocks_from_lines(start, &lines));
+    }
+    out
+}
+
+// ---------------------------------------------------------------- Evidence side
+
+#[derive(Debug, Clone)]
+struct Reported {
+    reference: Reference,
+    path: String,
+    /// Some(blocks) for reported patches; None for add/delete handled via `whole_file`
+    blocks: Vec<Block>,
+    whole_file_added: Option<Vec<String>>,
+    session_stream: String,
+    ordinal: u64,
+}
+
+fn lines_of(s: &str) -> Vec<String> {
+    s.lines().map(str::to_owned).collect()
+}
+
+fn provider_of(e: &EventRow) -> String {
+    e.payload["provider"].as_str().unwrap_or("unknown").to_string()
+}
+
+fn native_id(e: &EventRow) -> String {
+    for k in ["tool_use_id", "call_id", "native_item_id"] {
+        if let Some(s) = e.payload[k].as_str() {
+            return s.to_string();
+        }
+    }
+    String::new()
+}
+
+fn collect_reported(events: &[EventRow]) -> Vec<Reported> {
+    let mut out = Vec::new();
+    for e in events.iter().filter(|e| e.kind == "file.edit.completed") {
+        let reference = Reference { event_key: e.key.clone(), kind: e.kind.clone(), provider: provider_of(e), native_id: native_id(e) };
+        let mk = |path: String, blocks: Vec<Block>, whole: Option<Vec<String>>| Reported {
+            reference: reference.clone(), path, blocks, whole_file_added: whole, session_stream: e.stream_id.clone(), ordinal: e.ordinal,
+        };
+        if let Some(arr) = e.payload["changes"].as_array() {
+            // Codex FileChange
+            if e.payload["status"].as_str() != Some("completed") {
+                continue;
+            }
+            for c in arr {
+                let path = c["rel_path"].as_str().unwrap_or("").to_string();
+                if path.is_empty() {
+                    continue;
+                }
+                match c["operation"].as_str().unwrap_or("") {
+                    "update" => out.push(mk(path, blocks_from_unified_text(c["unified_diff"].as_str().unwrap_or("")), None)),
+                    "add" => out.push(mk(path, vec![], Some(lines_of(c["content"].as_str().unwrap_or(""))))),
+                    "delete" => out.push(mk(path, vec![Block { old_pos: 1, removed: lines_of(c["content"].as_str().unwrap_or("")), added: vec![] }], None)),
+                    _ => {}
+                }
+            }
+        } else if let Some(path) = e.payload["rel_path"].as_str() {
+            // Claude Edit/Write result
+            let hunks = e.payload["structured_patch"].as_array().cloned().unwrap_or_default();
+            let mut blocks = Vec::new();
+            for h in &hunks {
+                let lines: Vec<String> = h["lines"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+                blocks.extend(blocks_from_lines(h["oldStart"].as_u64().unwrap_or(1), &lines));
+            }
+            let whole = if e.payload["write_kind"] == "create" { e.payload["content"].as_str().map(lines_of) } else { None };
+            out.push(mk(path.to_string(), blocks, whole));
+        }
+    }
+    out
+}
+
+fn prompt_for(events: &[EventRow], r: &Reported) -> Option<String> {
+    events
+        .iter()
+        .filter(|e| e.kind == "message.user" && e.stream_id == r.session_stream && e.ordinal <= r.ordinal)
+        .max_by_key(|e| e.ordinal)
+        .and_then(|e| e.payload["text"].as_str().map(str::to_owned))
+}
+
+/// Edit requests whose request never produced a reported effect, with their recorded outcome.
+fn collect_attempts(events: &[EventRow]) -> Vec<Attempt> {
+    let completed: BTreeMap<String, String> = events
+        .iter()
+        .filter(|e| e.kind == "tool.completed")
+        .filter_map(|e| Some((e.payload["tool_use_id"].as_str()?.to_string(), e.payload["outcome"].as_str()?.to_string())))
+        .collect();
+    let effect: std::collections::BTreeSet<String> = events
+        .iter()
+        .filter(|e| e.kind == "file.edit.completed")
+        .filter_map(|e| e.payload["tool_use_id"].as_str().map(str::to_owned))
+        .collect();
+    let mut out = Vec::new();
+    for e in events.iter().filter(|e| e.kind == "file.edit.requested") {
+        let Some(id) = e.payload["tool_use_id"].as_str() else { continue };
+        if effect.contains(id) {
+            continue;
+        }
+        let outcome = completed.get(id).cloned().unwrap_or_else(|| "unknown".into());
+        for t in e.payload["targets"].as_array().into_iter().flatten() {
+            if let Some(p) = t["rel_path"].as_str() {
+                out.push(Attempt { path: p.to_string(), outcome: outcome.clone(), reference: Reference { event_key: e.key.clone(), kind: e.kind.clone(), provider: provider_of(e), native_id: id.to_string() } });
+            }
+        }
+    }
+    out
+}
+
+/// Shell commands that literally mention a path (weak, file-level candidates only).
+fn shell_mentions(events: &[EventRow], path: &str) -> Vec<Reference> {
+    events
+        .iter()
+        .filter(|e| e.kind == "command.completed" || e.kind == "command.requested")
+        .filter(|e| e.payload["command"].as_str().is_some_and(|c| c.contains(path)))
+        .map(|e| Reference { event_key: e.key.clone(), kind: e.kind.clone(), provider: provider_of(e), native_id: native_id(e) })
+        .collect()
+}
+
+// ---------------------------------------------------------------- Classification
+
+fn same_content(a: &Block, b: &Block) -> bool {
+    a.removed == b.removed && a.added == b.added
+}
+
+fn classify_file(path: &str, side: Side, blocks: &[Block], reported: &[Reported], events: &[EventRow], unsupported: Option<&'static str>) -> FileReport {
+    let mut report = FileReport { path: path.to_string(), side, hunks: vec![], unsupported, file_claims: vec![] };
+    if unsupported.is_some() {
+        return report;
+    }
+    let file_reported: Vec<&Reported> = reported.iter().filter(|r| r.path == path).collect();
+    for b in blocks {
+        let mut claims = Vec::new();
+        // Candidate provider blocks with identical removed/added content.
+        let content_hits: Vec<(&Reported, &Block)> = file_reported.iter().flat_map(|r| r.blocks.iter().map(move |pb| (*r, pb))).filter(|(_, pb)| same_content(pb, b)).collect();
+        // Ambiguity: the same content appears in several current git blocks -> require positional equality.
+        let git_dupes = blocks.iter().filter(|g| same_content(g, b)).count();
+        let resolved: Vec<&(&Reported, &Block)> = if git_dupes > 1 {
+            content_hits.iter().filter(|(_, pb)| pb.old_pos == b.old_pos).collect()
+        } else {
+            content_hits.iter().collect()
+        };
+        if !resolved.is_empty() {
+            let mut reasons = vec!["exact_removed_added_lines"];
+            if resolved.iter().any(|(_, pb)| pb.old_pos != b.old_pos) {
+                reasons.push("position_shifted");
+            }
+            if git_dupes > 1 {
+                reasons.push("disambiguated_by_position");
+            }
+            if resolved.len() > 1 {
+                reasons.push("multiple_compatible_contributions");
+            }
+            let evidence: Vec<Reference> = resolved.iter().map(|(r, _)| r.reference.clone()).collect();
+            claims.push(Claim { claim: "content_match", status: "observed", rule: "exact-lines", reasons: reasons.clone(), evidence: evidence.clone(), prompt: None });
+            claims.push(Claim {
+                claim: "current_attribution",
+                status: "inferred",
+                rule: "CP-03",
+                reasons: reasons.into_iter().chain(["provider_reported_patch_not_independent_state"]).collect(),
+                evidence,
+                prompt: prompt_for(events, resolved[0].0),
+            });
+        } else if git_dupes > 1 && !content_hits.is_empty() {
+            claims.push(Claim { claim: "file_candidate", status: "inferred", rule: "CP-06", reasons: vec!["ambiguous_repeated_text"], evidence: content_hits.iter().map(|(r, _)| r.reference.clone()).collect(), prompt: None });
+        }
+        let unknown = claims.is_empty();
+        report.hunks.push(HunkReport { block: b.clone(), claims, unknown });
+    }
+    // File-level context (CP-04): any recorded edit evidence or literal shell mention of this path.
+    let mut evidence: Vec<Reference> = file_reported.iter().map(|r| r.reference.clone()).collect();
+    let attributed: std::collections::BTreeSet<String> =
+        report.hunks.iter().flat_map(|h| h.claims.iter().flat_map(|c| c.evidence.iter().map(|e| e.event_key.clone()))).collect();
+    let mut reasons = Vec::new();
+    if evidence.iter().any(|r| !attributed.contains(&r.event_key)) {
+        reasons.push("reported_patch_not_in_current_diff");
+    }
+    // Shell mentions are weak and often read-only (cat, git diff): shown only for changes nothing else explains.
+    let shell = if report.hunks.iter().any(|h| h.unknown) { shell_mentions(events, path) } else { vec![] };
+    if !shell.is_empty() {
+        reasons.push("shell_command_mentions_path");
+        evidence.extend(shell);
+    }
+    evidence.retain(|r| !attributed.contains(&r.event_key));
+    if !evidence.is_empty() && !reasons.is_empty() {
+        report.file_claims.push(Claim { claim: "file_candidate", status: "inferred", rule: "CP-04", reasons, evidence, prompt: None });
+    }
+    report
+}
+
+fn untracked_report(top: &Path, path: &str, reported: &[Reported], events: &[EventRow]) -> FileReport {
+    let mut rep = FileReport { path: path.to_string(), side: Side::Untracked, hunks: vec![], unsupported: None, file_claims: vec![] };
+    let Ok(bytes) = std::fs::read(top.join(path)) else { rep.unsupported = Some("unreadable"); return rep };
+    let Ok(text) = String::from_utf8(bytes) else { rep.unsupported = Some("binary"); return rep };
+    let cur = lines_of(&text);
+    let hits: Vec<&Reported> = reported.iter().filter(|r| r.path == path && r.whole_file_added.as_ref() == Some(&cur)).collect();
+    if !hits.is_empty() {
+        let evidence: Vec<Reference> = hits.iter().map(|r| r.reference.clone()).collect();
+        rep.file_claims.push(Claim { claim: "content_match", status: "observed", rule: "exact-file-content", reasons: vec!["whole_file_equals_reported_content"], evidence: evidence.clone(), prompt: None });
+        rep.file_claims.push(Claim { claim: "current_attribution", status: "inferred", rule: "CP-03", reasons: vec!["whole_file_equals_reported_content", "provider_reported_patch_not_independent_state"], evidence, prompt: prompt_for(events, hits[0]) });
+    } else {
+        let mut evidence: Vec<Reference> = reported.iter().filter(|r| r.path == path).map(|r| r.reference.clone()).collect();
+        evidence.extend(shell_mentions(events, path));
+        if !evidence.is_empty() {
+            rep.file_claims.push(Claim { claim: "file_candidate", status: "inferred", rule: "CP-04", reasons: vec!["reported_content_differs_or_missing"], evidence, prompt: None });
+        }
+    }
+    rep
+}
+
+/// Compute the contextual diff of a worktree and classify each change. Read-only.
+pub fn inspect(store: &Store, worktree_id: &str, top: &Path) -> Result<Comparison> {
+    let events = store.events_detailed(worktree_id)?;
+    let reported = collect_reported(&events);
+    let mut h = Sha256::new();
+    let head = git::run(top, &["rev-parse", "--verify", "-q", "HEAD"]).unwrap_or_default();
+    h.update(&head);
+    let mut files = Vec::new();
+    for (side, extra) in [(Side::Staged, Some("--cached")), (Side::Unstaged, None)] {
+        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0"];
+        if let Some(x) = extra {
+            args.push(x);
+        }
+        let out = git::run(top, &args)?;
+        h.update([side as u8]);
+        h.update(&out);
+        for (path, blocks, unsupported) in parse_unified(&String::from_utf8_lossy(&out)) {
+            files.push(classify_file(&path, side, &blocks, &reported, &events, unsupported));
+        }
+    }
+    let untracked = git::run(top, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    h.update(&untracked);
+    for p in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let path = String::from_utf8_lossy(p).into_owned();
+        files.push(untracked_report(top, &path, &reported, &events));
+    }
+    let id: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Comparison { id, files, attempts: collect_attempts(&events) })
+}
