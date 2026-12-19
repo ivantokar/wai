@@ -51,3 +51,7 @@ Source location observed: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`. `sessi
 - F03 (denied/failed), F05–F09, resume/fork, hooks.
 - Claude Code half: **blocked** — nested `claude -p` returned `Credit balance is too low` (API 400) because `ANTHROPIC_API_KEY` in the environment takes precedence over the claude.ai login. Not worked around.
 - #15 go/no-go requires both providers and a maintainer decision; not recorded here.
+
+## Wrapper variability (found while building the M1.2 adapter)
+
+The JS wrapper around `apply_patch` is not constant: `text(await tools.apply_patch("..."))` and `const result = await tools.apply_patch("..."); text(result)` were both seen, and in one F02 request the model **computed the patch argument with JavaScript** (variants of the clamp signature in arrays) before calling `apply_patch`. A static parse then yields no targets. The adapter records `file.edit.requested` with `targets: null, reason: dynamic_patch_argument`, and effect evidence comes only from the later `FileChange` item.

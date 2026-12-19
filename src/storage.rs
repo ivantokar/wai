@@ -115,6 +115,16 @@ fn path_bytes(p: &Path) -> Vec<u8> {
     p.to_string_lossy().into_owned().into_bytes()
 }
 
+#[cfg(unix)]
+fn bytes_path(b: Vec<u8>) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    PathBuf::from(std::ffi::OsString::from_vec(b))
+}
+#[cfg(not(unix))]
+fn bytes_path(b: Vec<u8>) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(&b).into_owned())
+}
+
 impl Store {
     pub fn open(root: &Path) -> Result<Store> {
         private_dir(root)?;
@@ -201,6 +211,34 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Worktrees currently eligible for historical collection (not paused, collection on).
+    pub fn authorized_worktrees(&self) -> Result<Vec<(String, PathBuf)>> {
+        let mut st = self.conn.prepare("SELECT id, toplevel FROM worktrees WHERE paused = 0 AND collect_history = 1")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, b) = r?;
+            out.push((id, bytes_path(b)));
+        }
+        Ok(out)
+    }
+
+    /// Latest generation of a stream for a provider locator: (stream id, generation number).
+    pub fn latest_stream(&self, provider: &str, locator: &Path) -> Result<Option<(String, u64)>> {
+        let loc = path_bytes(locator);
+        let mut st = self.conn.prepare("SELECT id, generation FROM source_streams WHERE provider=?1 AND locator=?2")?;
+        let rows = st.query_map(params![provider, loc], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut best: Option<(String, u64)> = None;
+        for r in rows {
+            let (id, g) = r?;
+            let n = g.trim_start_matches('g').parse::<u64>().unwrap_or(0);
+            if best.as_ref().is_none_or(|b| n > b.1) {
+                best = Some((id, n));
+            }
+        }
+        Ok(best)
+    }
+
     pub fn get_or_create_stream(&mut self, provider: &str, locator: &Path, generation: &str) -> Result<String> {
         let loc = path_bytes(locator);
         if let Some(id) = self
@@ -262,8 +300,18 @@ impl Store {
             .optional()?)
     }
 
+    /// Event kinds in storage order, for tests and `wai events`.
+    pub fn event_rows(&self, worktree_id: Option<&str>) -> Result<Vec<(String, String, String)>> {
+        let mut st = self.conn.prepare(
+            "SELECT e.kind, COALESCE(e.extraction_key,''), e.payload FROM events e JOIN source_records r ON r.key=e.record_key
+             WHERE (?1 IS NULL OR r.worktree_id=?1) ORDER BY r.stream_id, r.ordinal, e.rowid",
+        )?;
+        let rows = st.query_map([worktree_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn count(&self, table: &str) -> Result<i64> {
-        const TABLES: &[&str] = &["projects", "worktrees", "source_streams", "source_records", "events", "artifacts"];
+        const TABLES: &[&str] = &["projects", "worktrees", "source_streams", "source_records", "events", "artifacts", "source_checkpoints"];
         if !TABLES.contains(&table) {
             return Err(Error::Invalid(format!("unknown table {table}")));
         }

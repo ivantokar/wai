@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use wai::ingest::{self, Provider};
 use wai::{git, storage, Result};
 
 #[derive(Parser)]
@@ -21,6 +22,15 @@ enum Cmd {
     },
     /// List registered checkouts
     Status,
+    /// Import existing local agent history for registered checkouts (idempotent, incremental)
+    Import {
+        /// codex | claude (default: both)
+        #[arg(long)]
+        provider: Option<String>,
+        /// import this file instead of discovering history
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
 }
 
 fn run() -> Result<()> {
@@ -45,6 +55,33 @@ fn run() -> Result<()> {
             for (wid, pid, top) in store.list_worktrees()? {
                 println!("{wid}\t{pid}\t{}", String::from_utf8_lossy(&top));
             }
+        }
+        Cmd::Import { provider, file } => {
+            let mut store = storage::Store::open(&storage::data_root()?)?;
+            let providers: Vec<Provider> = match provider.as_deref() {
+                None => vec![Provider::Codex, Provider::Claude],
+                Some("codex") => vec![Provider::Codex],
+                Some("claude") => vec![Provider::Claude],
+                Some(o) => return Err(wai::Error::Invalid(format!("unknown provider {o}"))),
+            };
+            let (mut files, mut records, mut events, mut unscoped) = (0u64, 0u64, 0usize, 0u64);
+            for p in providers {
+                let paths = match &file {
+                    Some(f) => vec![f.clone()],
+                    None => ingest::discover(p),
+                };
+                for path in paths {
+                    let r = ingest::import_file(&mut store, p, &path)?;
+                    files += 1;
+                    records += r.records_new;
+                    events += r.events_new;
+                    unscoped += r.stalled_unauthorized_at.is_some() as u64;
+                    for d in r.diagnostics.iter().filter(|d| d.kind != "unauthorized_scope") {
+                        eprintln!("{}:{}: {} {}", path.display(), d.ordinal, d.kind, d.detail);
+                    }
+                }
+            }
+            println!("files {files}, new records {records}, new events {events}, outside registered checkouts (metadata only) {unscoped}");
         }
     }
     Ok(())
