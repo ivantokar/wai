@@ -9,7 +9,10 @@ Source location observed: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`. `sessi
 | F01 | single-file `apply_patch` edit | Done |
 | F02 | create + delete + update in one request | Done |
 | F04 | shell write, command exits 3 | Done |
-| F03, F05–F09 | — | **Not run** |
+| F03 | edit under `-s read-only` | Done — denial **not** reproduced (see below) |
+| F05 | repeated identical snippet | Done |
+| F06 | manual edit overlapping an agent edit | Done (no model call) |
+| F07, F08, F09 | concurrent/worktree, resume/fork, hooks | **Not run** |
 
 ## Observed record shapes (this version)
 
@@ -20,6 +23,12 @@ Source location observed: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`. `sessi
 - F04: `CommandExecution` item with `exit_code: 3`, `command` as argv array (`/bin/zsh -lc ...`), `aggregated_output`. The file was modified by the shell command and **no FileChange record exists** — shell writes are invisible as edits; file-level candidate only (CP-04).
 - Command start/end appear as `CommandExecution` item_completed with structured `exit_code`; the legacy `exec_command_end` / `patch_apply_end` shapes from #14 were **not** observed in this version.
 - Session/turn identity: `session_meta.id`, `turn_context.turn_id`, `internal_chat_message_metadata_passthrough.turn_id` on response items. User prompt is a `response_item/message` with role `user`; developer/system context is also messages (must be distinguished).
+
+## Additional findings (F03, F05, F06)
+
+- F03: under `-s read-only` the `apply_patch` still completed. A **separate rollout file** was written for an approval review: `session_meta.source = {"subagent":{"other":"guardian"}}`, `thread_source = "guardian_review"`, same `cwd`, no edit records. The user session itself shows one FileChange (`completed`). So (a) a denial/failure case was not obtained, and (b) one user request yields **two** rollout files in the same cwd; the importer must classify guardian/subagent sessions and not count them as user sessions or edit sources.
+- F05: file had two identical `x = 1` blocks; agent changed the second. FileChange `unified_diff` is `@@ -3,3 +3,3 @@` with context lines and distinct old/new line numbers, so it identifies the second occurrence by position; it is not ambiguous in this run. Pure text matching of `-x = 1/+x = 2` alone would be ambiguous, so matching must use hunk coordinates plus context, not changed text only.
+- F06: after a manual edit changed the same line to `x = 3`, Git's current hunk is `-x = 1/+x = 3`; the provider-reported `+x = 2` no longer matches. Exact-match inference correctly fails; the supported claim is historical effect (the agent wrote `x = 2` at that time) plus file-level candidate, not current-hunk attribution.
 
 ## Supported claims from this fixture set (N = 3 runs, 1 provider)
 
