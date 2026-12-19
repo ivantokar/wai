@@ -183,7 +183,7 @@ impl Store {
             return Err(Error::Invalid(format!("database schema {current} is newer than this build ({newest})")));
         }
         for (v, sql) in MIGRATIONS.iter().filter(|m| m.0 > current) {
-            let tx = self.conn.transaction()?;
+            let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute_batch(sql)?;
             tx.execute("INSERT INTO schema_migrations(version) VALUES (?1)", [v])?;
             tx.commit()?;
@@ -199,7 +199,7 @@ impl Store {
     pub fn register(&mut self, loc: &RepoLocation, confirmed: bool) -> Result<Registration> {
         let common = path_bytes(&loc.common_dir);
         let top = path_bytes(&loc.toplevel);
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing: Option<(String, String)> = tx
             .query_row(
                 "SELECT p.id, w.id FROM worktrees w JOIN projects p ON p.id = w.project_id WHERE w.toplevel = ?1",
@@ -341,23 +341,17 @@ impl Store {
 
     pub fn get_or_create_stream(&mut self, provider: &str, locator: &Path, generation: &str) -> Result<String> {
         let loc = path_bytes(locator);
-        if let Some(id) = self
-            .conn
-            .query_row(
-                "SELECT id FROM source_streams WHERE provider=?1 AND locator=?2 AND generation=?3",
-                params![provider, loc, generation],
-                |r| r.get(0),
-            )
-            .optional()?
-        {
-            return Ok(id);
-        }
         let id = uuid::Uuid::new_v4().to_string();
+        // Atomic upsert: concurrent importers converge on one stream row instead of racing check-then-insert.
         self.conn.execute(
-            "INSERT INTO source_streams(id, provider, locator, generation) VALUES (?1,?2,?3,?4)",
+            "INSERT INTO source_streams(id, provider, locator, generation) VALUES (?1,?2,?3,?4) ON CONFLICT(provider, locator, generation) DO NOTHING",
             params![id, provider, loc, generation],
         )?;
-        Ok(id)
+        Ok(self.conn.query_row(
+            "SELECT id FROM source_streams WHERE provider=?1 AND locator=?2 AND generation=?3",
+            params![provider, loc, generation],
+            |r| r.get(0),
+        )?)
     }
 
     /// Open an existing database for a short-lived hook invocation: no migration, no directory
@@ -424,7 +418,7 @@ impl Store {
 
     /// Idempotently ingest one record with its events and advance the checkpoint in ONE transaction.
     pub fn ingest_record(&mut self, rec: &RecordInput<'_>) -> Result<IngestOutcome> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let rkey = identity::source_record_key(rec.stream_id, rec.generation, rec.ordinal, rec.locator_kind);
         let record_new = tx.execute(
             "INSERT INTO source_records(key, stream_id, ordinal, byte_offset, worktree_id) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(key) DO NOTHING",
@@ -500,7 +494,7 @@ impl Store {
     /// explicitly re-enables it. Checkpoints of the affected streams are removed too, so a later
     /// explicit re-import is complete rather than silently resuming past purged records.
     pub fn clear_worktree(&mut self, worktree_id: &str) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM source_checkpoints WHERE stream_id IN (SELECT DISTINCT stream_id FROM source_records WHERE worktree_id=?1)",
             [worktree_id],
@@ -531,7 +525,7 @@ impl Store {
     /// its last worktree. Group membership of a removed project disappears; groups remain.
     pub fn remove_worktree(&mut self, worktree_id: &str) -> Result<()> {
         self.clear_worktree(worktree_id)?;
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let project: Option<String> = tx.query_row("SELECT project_id FROM worktrees WHERE id=?1", [worktree_id], |r| r.get(0)).optional()?;
         tx.execute("DELETE FROM worktrees WHERE id=?1", [worktree_id])?;
         if let Some(p) = project {
