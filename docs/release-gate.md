@@ -47,3 +47,11 @@ Evidence is automated tests in `tests/` (run `cargo test`; last full run: see CI
 - Codex hooks were validated on 2026-12-19 (`research/m0.1/codex-hooks-0.178.0.md`); live capture needs the user to approve the hook inside Codex first. Still untested: Codex fork/subagent sessions with hooks. Claude subagent sessions were validated (`research/m0.1/claude-subagents-2.1.353.md`) and led to rule CP-07.
 - Lazy-fetch / partial-clone Git behavior.
 - Packaging and release artifacts, dependency license/security review. This is a pre-release (0.0.1) source tree; no release is published.
+
+## P1 status and decisions (2026-12-19)
+
+Delivered after the MVP gate: historical search (`docs/search.md`, CLI and TUI), evidence graph (`docs/graph.md`, CLI and TUI), rule CP-07 (inferred attribution from a successful Edit request, subagent transcripts), rule CP-08 (shell write targets as file-level candidates), validated Codex hook payloads. 113 tests, CI green on macOS and Linux.
+
+**Maintainer decision: file-state snapshots are not collected.** Consequently these are out of scope and not planned: verification trail (#9, needs the state a check ran against), historical state replay (#10 sections 4-5, needs before/after file states), superseded/reverted lineage in the graph, and any upgrade of current attribution beyond `inferred`. The graph and search keep working on retained events and say so explicitly (`gap:` lines).
+
+Still open and unmeasured: benchmarks, packaging and dependency review, developer evaluation, Codex fork/subagent sessions, Codex agent statements in search, group graphs, `paths`/`affected` graph queries.
