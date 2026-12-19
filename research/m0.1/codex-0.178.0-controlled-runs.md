@@ -12,7 +12,9 @@ Source location observed: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`. `sessi
 | F03 | edit under `-s read-only` | Done — denial **not** reproduced (see below) |
 | F05 | repeated identical snippet | Done |
 | F06 | manual edit overlapping an agent edit | Done (no model call) |
-| F07, F08, F09 | concurrent/worktree, resume/fork, hooks | **Not run** |
+| F07 | linked worktree | Done |
+| F08 | resume | Done (resume only; fork, subagent, growing file not run) |
+| F09 | hooks | **Not run** |
 
 ## Observed record shapes (this version)
 
@@ -29,6 +31,12 @@ Source location observed: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`. `sessi
 - F03: under `-s read-only` the `apply_patch` still completed. A **separate rollout file** was written for an approval review: `session_meta.source = {"subagent":{"other":"guardian"}}`, `thread_source = "guardian_review"`, same `cwd`, no edit records. The user session itself shows one FileChange (`completed`). So (a) a denial/failure case was not obtained, and (b) one user request yields **two** rollout files in the same cwd; the importer must classify guardian/subagent sessions and not count them as user sessions or edit sources.
 - F05: file had two identical `x = 1` blocks; agent changed the second. FileChange `unified_diff` is `@@ -3,3 +3,3 @@` with context lines and distinct old/new line numbers, so it identifies the second occurrence by position; it is not ambiguous in this run. Pure text matching of `-x = 1/+x = 2` alone would be ambiguous, so matching must use hunk coordinates plus context, not changed text only.
 - F06: after a manual edit changed the same line to `x = 3`, Git's current hunk is `-x = 1/+x = 3`; the provider-reported `+x = 2` no longer matches. Exact-match inference correctly fails; the supported claim is historical effect (the agent wrote `x = 2` at that time) plus file-level candidate, not current-hunk attribution.
+
+## F07 / F08
+
+- F07: run in a linked worktree (`git worktree add`): its own rollout file with `cwd` = worktree path and `git: {commit_hash, branch: "wt2"}` in `session_meta`; the main checkout was untouched. Worktree identity comes from `cwd` + `session_meta.git`, not the session ID.
+- F08: `codex exec resume --last` (note: `-s` is not accepted by `resume`) **appended to the same rollout file** and same session ID (a second `task_started`/turn, 55 records), no new file. So a stream grows over time and has multiple turns per session; checkpoints must be per stream with append detection. Fork/subagent not tested here; guardian review sessions are separate files carrying `parent_thread_id` in `session_meta`.
+- `session_meta` also carries `history_mode: "paginated"`, confirming the paginated shape; legacy shapes not observed.
 
 ## Supported claims from this fixture set (N = 3 runs, 1 provider)
 
