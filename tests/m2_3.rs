@@ -215,3 +215,25 @@ fn hook_install_refuses_invalid_config_and_missing_file_is_created() {
     assert_eq!(uninstall(&fresh).unwrap(), 4);
     assert_eq!(uninstall(&d.path().join("absent.json")).unwrap(), 0);
 }
+
+#[test]
+fn real_codex_hook_payloads_are_accepted_and_do_not_forge_file_edits() {
+    // Captured from codex-cli 0.178.0 (SessionStart, UserPromptSubmit, Pre/PostToolUse for Bash and apply_patch, Stop).
+    let e = setup(true);
+    let raw = fs::read_to_string("tests/fixtures/hooks/codex-apply-patch.jsonl").unwrap().replace("__FX_CWD__", &e.top.to_string_lossy());
+    let mut stored = 0;
+    for l in raw.lines() {
+        match capture(e.data.path(), Provider::Codex, l.as_bytes()) {
+            Outcome::Stored => stored += 1,
+            Outcome::Ignored(_) | Outcome::Duplicate => {}
+            Outcome::Dropped(m) => panic!("dropped: {m}"),
+        }
+    }
+    assert!(stored >= 1);
+    let mut s = Store::open(e.data.path()).unwrap();
+    drain(&mut s, 100).unwrap();
+    let rows = s.events_detailed(&e.wt).unwrap();
+    assert!(rows.iter().any(|r| r.kind == "message.user" && r.payload["provider"] == "codex" && r.payload["source_mode"] == "hook"));
+    // an apply_patch hook carries only the patch text and a shell-style result: it must not be stored as a reported file effect
+    assert!(!rows.iter().any(|r| r.kind == "file.edit.completed"));
+}
