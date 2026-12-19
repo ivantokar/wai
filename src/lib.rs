@@ -7,6 +7,7 @@ pub mod ingest;
 pub mod provenance;
 pub mod redact;
 pub mod render;
+pub mod shellwrite;
 pub mod storage;
 pub mod tui;
 

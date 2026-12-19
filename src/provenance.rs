@@ -331,6 +331,49 @@ fn collect_attempts(events: &[EventRow]) -> Vec<Attempt> {
     out
 }
 
+/// Shell commands that named `path` as a write target (CP-08). Failed or denied commands are excluded.
+/// Relative targets are only tied to the worktree root when the command never changes directory.
+fn shell_writes(events: &[EventRow], path: &str, top: &Path) -> (Vec<Reference>, Vec<&'static str>) {
+    let bad: std::collections::BTreeSet<&str> = events
+        .iter()
+        .filter(|e| e.kind == "tool.completed" && e.payload["outcome"].as_str().is_some_and(|o| o != "succeeded"))
+        .filter_map(|e| e.payload["tool_use_id"].as_str())
+        .collect();
+    let mut refs: Vec<Reference> = Vec::new();
+    let mut kinds: Vec<&'static str> = Vec::new();
+    for e in events.iter().filter(|e| e.kind == "command.requested" || e.kind == "command.completed") {
+        if native_id(e).is_empty() && e.kind == "command.requested" {
+            continue;
+        }
+        if bad.contains(native_id(e).as_str()) || e.payload["exit_code"].as_i64().is_some_and(|c| c != 0) {
+            continue;
+        }
+        let Some(cmd) = e.payload["command"].as_str() else { continue };
+        let t = crate::shellwrite::targets(cmd);
+        for w in &t.writes {
+            let rel = if let Some(abs) = w.target.strip_prefix('/') {
+                Path::new(&format!("/{abs}")).strip_prefix(top).ok().map(|r| r.to_string_lossy().into_owned())
+            } else if !w.resolved {
+                None
+            } else {
+                Some(w.target.trim_start_matches("./").to_string())
+            };
+            let Some(rel) = rel.map(|r| r.trim_end_matches('/').to_string()).filter(|r| !r.is_empty() && !r.split('/').any(|c| c == "..")) else { continue };
+            let dir_op = matches!(w.kind, "remove" | "restore" | "move_source");
+            if rel == path || (dir_op && path.starts_with(&format!("{rel}/"))) {
+                let r = Reference { event_key: e.key.clone(), kind: e.kind.clone(), provider: provider_of(e), native_id: native_id(e) };
+                if !refs.iter().any(|x| x.event_key == r.event_key) {
+                    refs.push(r);
+                }
+                if !kinds.contains(&w.kind) {
+                    kinds.push(w.kind);
+                }
+            }
+        }
+    }
+    (refs, kinds)
+}
+
 /// Shell commands that literally mention a path (weak, file-level candidates only).
 fn shell_mentions(events: &[EventRow], path: &str) -> Vec<Reference> {
     events
@@ -347,7 +390,7 @@ fn same_content(a: &Block, b: &Block) -> bool {
     a.removed == b.removed && a.added == b.added
 }
 
-fn classify_file(path: &str, side: Side, blocks: &[Block], reported: &[Reported], events: &[EventRow], unsupported: Option<&'static str>) -> FileReport {
+fn classify_file(top: &Path, path: &str, side: Side, blocks: &[Block], reported: &[Reported], events: &[EventRow], unsupported: Option<&'static str>) -> FileReport {
     let mut report = FileReport { path: path.to_string(), side, hunks: vec![], unsupported, file_claims: vec![] };
     if unsupported.is_some() {
         return report;
@@ -422,8 +465,18 @@ fn classify_file(path: &str, side: Side, blocks: &[Block], reported: &[Reported]
     if file_reported.iter().any(|r| r.intent && !attributed.contains(&r.reference.event_key)) {
         reasons.push("successful_edit_request_not_matched_in_current_diff");
     }
+    // Shell commands that name this path as a write target (CP-08): stronger than a mention, still only a candidate.
+    let any_unknown = report.hunks.iter().any(|h| h.unknown);
+    let (writes, write_kinds) = if any_unknown { shell_writes(events, path, top) } else { (vec![], vec![]) };
+    let written: std::collections::BTreeSet<String> = writes.iter().map(|r| r.event_key.clone()).collect();
+    if !writes.is_empty() {
+        let mut r = vec!["shell_command_writes_path"];
+        r.extend(write_kinds);
+        report.file_claims.push(Claim { claim: "file_candidate", status: "inferred", rule: "CP-08", reasons: r, evidence: writes, prompt: None });
+    }
     // Shell mentions are weak and often read-only (cat, git diff): shown only for changes nothing else explains.
-    let shell = if report.hunks.iter().any(|h| h.unknown) { shell_mentions(events, path) } else { vec![] };
+    let mut shell = if any_unknown { shell_mentions(events, path) } else { vec![] };
+    shell.retain(|r| !written.contains(&r.event_key));
     if !shell.is_empty() {
         reasons.push("shell_command_mentions_path");
         evidence.extend(shell);
@@ -446,8 +499,15 @@ fn untracked_report(top: &Path, path: &str, reported: &[Reported], events: &[Eve
         rep.file_claims.push(Claim { claim: "content_match", status: "observed", rule: "exact-file-content", reasons: vec!["whole_file_equals_reported_content"], evidence: evidence.clone(), prompt: None });
         rep.file_claims.push(Claim { claim: "current_attribution", status: "inferred", rule: "CP-03", reasons: vec!["whole_file_equals_reported_content", "provider_reported_patch_not_independent_state"], evidence, prompt: prompt_for(events, hits[0]) });
     } else {
+        let (writes, write_kinds) = shell_writes(events, path, top);
+        let written: std::collections::BTreeSet<String> = writes.iter().map(|r| r.event_key.clone()).collect();
+        if !writes.is_empty() {
+            let mut r = vec!["shell_command_writes_path"];
+            r.extend(write_kinds);
+            rep.file_claims.push(Claim { claim: "file_candidate", status: "inferred", rule: "CP-08", reasons: r, evidence: writes, prompt: None });
+        }
         let mut evidence: Vec<Reference> = reported.iter().filter(|r| r.path == path).map(|r| r.reference.clone()).collect();
-        evidence.extend(shell_mentions(events, path));
+        evidence.extend(shell_mentions(events, path).into_iter().filter(|r| !written.contains(&r.event_key)));
         if !evidence.is_empty() {
             rep.file_claims.push(Claim { claim: "file_candidate", status: "inferred", rule: "CP-04", reasons: vec!["reported_content_differs_or_missing"], evidence, prompt: None });
         }
@@ -473,7 +533,7 @@ pub fn inspect(store: &Store, worktree_id: &str, top: &Path) -> Result<Compariso
         h.update([side as u8]);
         h.update(&out);
         for (path, blocks, unsupported) in parse_unified(&String::from_utf8_lossy(&out)) {
-            files.push(classify_file(&path, side, &blocks, &reported, &events, unsupported));
+            files.push(classify_file(top, &path, side, &blocks, &reported, &events, unsupported));
         }
     }
     let untracked = git::run(top, &["ls-files", "--others", "--exclude-standard", "-z"])?;
