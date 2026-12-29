@@ -30,6 +30,10 @@ Pushing a tag `v*` runs `.github/workflows/release.yml`: tests, release builds f
 
 A Homebrew formula lives in `ivantokar/homebrew-tap` (`Formula/wai.rb`).
 
+## Local verification (v0.0.2)
+
+The CI-built macOS arm64 archive was downloaded, its SHA-256 checked, and run end to end on a disposable repository (register, import, changes, search, graph, groups, clear, JSON); the data file was 0600. The Homebrew formula was installed and `brew test`ed from a temporary local tap pointed at the archive, then removed. This found two defects, both fixed: the database file was created 0644 (fixed in v0.0.2) and the formula looked for the binary in a subdirectory Homebrew had already stripped. Not run locally: the Linux and macOS x86_64 binaries.
+
 ## Not done
 
 Notarization, Linux arm64, Windows, a changelog. While this repository is private, release assets and the formula's download URL are not reachable by anyone else.
