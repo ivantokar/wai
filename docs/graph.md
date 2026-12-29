@@ -30,7 +30,9 @@ Depth is clamped to 4 (default 2); at most 100 nodes, 200 edges and 25 relations
 ## Not done yet
 
 - TUI: no collapse of branches, no jump from a relation to the diff/session views, no no-color tuning beyond using text labels instead of colour.
-- `paths(from, to)`, `affected(prompt)` as separate queries, group-wide graphs.
+- `paths(from, to)` and `affected(prompt)` as separate queries.
+
+`wai graph --group NAME ...` runs the same query in every member checkout and prints one labeled, independent graph each (a member without the file or event reports that). No edge is ever created between repositories: a cross-repo link would need evidence that does not exist today.
 - Superseded/reverted lineage, verification applicability (#9), historical state (#10): they need state evidence that is not captured.
 - Pagination of high-degree nodes (they are truncated, with the count of hidden relations).
 - No benchmarks; limits are the specification's proposed starting values, not tuned.

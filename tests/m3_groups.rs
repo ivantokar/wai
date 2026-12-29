@@ -86,3 +86,27 @@ fn only_explicitly_approved_candidates_are_registered_and_grouped() {
     ok(&wai(d, &r, &["group", "delete", "product"]));
     assert_eq!(Store::open(d).unwrap().count("projects").unwrap(), 2);
 }
+
+#[test]
+fn group_graph_is_independent_per_checkout_and_never_links_repositories() {
+    let root = tempfile::tempdir().unwrap();
+    let r = fs::canonicalize(root.path()).unwrap();
+    for n in ["frontend", "backend"] {
+        mk(&r.join(n));
+    }
+    fs::write(r.join("frontend/f"), "changed").unwrap(); // only frontend has this file changed
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    ok(&wai(d, &r, &["group", "create", "product"]));
+    ok(&wai(d, &r, &["group", "add", "product", "frontend", "backend", "--register", "--yes"]));
+    let out = ok(&wai(d, &r, &["graph", "--group", "product", "--file", "f"]));
+    assert_eq!(out.matches("== ").count(), 2, "{out}");
+    assert!(out.contains("frontend") && out.contains("backend"));
+    assert!(out.contains("nothing links evidence across repositories"));
+    let j: serde_json::Value = serde_json::from_str(&ok(&wai(d, &r, &["graph", "--group", "product", "--file", "f", "--json"]))).unwrap();
+    let arr = j.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert!(arr.iter().all(|m| m.get("graph").is_some() || m.get("error").is_some()));
+    // an unknown group is an error, not an empty success
+    assert!(!wai(d, &r, &["graph", "--group", "missing", "--file", "f"]).status.success());
+}

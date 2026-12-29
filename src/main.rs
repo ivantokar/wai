@@ -128,6 +128,10 @@ enum Cmd {
         depth: usize,
         #[arg(long)]
         json: bool,
+        /// run the same query in every member of a group; each checkout gets its own labeled graph and
+        /// no edge is ever drawn between repositories
+        #[arg(long)]
+        group: Option<String>,
     },
     /// Manage logical project groups (never register or delete repositories)
     Group {
@@ -413,10 +417,7 @@ fn run() -> Result<()> {
                 }
             }
         }
-        Cmd::Graph { file, hunk, event, depth, json } => {
-            let (store, wt, top) = open_scope(&cwd)?;
-            let cmp = provenance::inspect(&store, &wt, &top)?;
-            let events = store.events_detailed(&wt)?;
+        Cmd::Graph { file, hunk, event, depth, json, group } => {
             let root = match (file, event) {
                 (Some(path), None) => match hunk {
                     Some(0) => return Err(wai::Error::Invalid("--hunk is 1-based".into())),
@@ -426,11 +427,45 @@ fn run() -> Result<()> {
                 (None, Some(key)) => graph::Root::Event { key },
                 _ => return Err(wai::Error::Invalid("give --file PATH [--hunk N] or --event KEY".into())),
             };
-            let g = graph::explore(&events, &cmp, &top, root, depth)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&g).map_err(|e| wai::Error::Invalid(e.to_string()))?);
+            let one = |store: &storage::Store, wt: &str, top: &std::path::Path| -> wai::Result<graph::Graph> {
+                let cmp = provenance::inspect(store, wt, top)?;
+                let events = store.events_detailed(wt)?;
+                graph::explore(&events, &cmp, top, root.clone(), depth)
+            };
+            if let Some(g) = group {
+                let store = storage::Store::open(&storage::data_root()?)?;
+                let members = store.group_worktrees(&g)?;
+                let mut out = Vec::new();
+                for (_, wt, top) in &members {
+                    out.push((top.clone(), one(&store, wt, top)));
+                }
+                if json {
+                    let v: Vec<_> = out
+                        .iter()
+                        .map(|(t, r)| match r {
+                            Ok(g) => serde_json::json!({"worktree": t.to_string_lossy(), "graph": g}),
+                            Err(e) => serde_json::json!({"worktree": t.to_string_lossy(), "error": e.to_string()}),
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&v).map_err(|e| wai::Error::Invalid(e.to_string()))?);
+                } else {
+                    for (top, r) in &out {
+                        println!("== {} ==", render::inline(&top.to_string_lossy()));
+                        match r {
+                            Ok(g) => print!("{}", graph::render(g)),
+                            Err(e) => println!("no graph here: {}", render::inline(&e.to_string())),
+                        }
+                    }
+                    println!("(independent graphs per checkout; nothing links evidence across repositories)");
+                }
             } else {
-                print!("{}", graph::render(&g));
+                let (store, wt, top) = open_scope(&cwd)?;
+                let g = one(&store, &wt, &top)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&g).map_err(|e| wai::Error::Invalid(e.to_string()))?);
+                } else {
+                    print!("{}", graph::render(&g));
+                }
             }
         }
         Cmd::Changes { json, group: Some(g) } => {
