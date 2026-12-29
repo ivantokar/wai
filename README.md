@@ -14,6 +14,8 @@ Early implementation (pre-release). The specification lives in GitHub Issues, wh
 
 Implemented so far (milestones M1.1–M1.4): checkout registration, incremental import of Codex and Claude Code history, contextual Git diff with evidence-qualified claims, plain CLI and a small TUI. No hooks, project groups, search or replay yet. Attribution is never claimed as observed: exact matches with a provider-reported patch are reported as *inferred*.
 
+Install (pre-release): `brew install ivantokar/tap/wai`, or download an archive from the [releases](https://github.com/ivantokar/wai/releases) page (SHA-256 files included), or build from source. Documentation: https://ivantokar.com/oss/wai/
+
 ```sh
 cargo build --release
 wai register --yes      # explicit, per checkout
