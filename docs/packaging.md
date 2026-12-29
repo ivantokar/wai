@@ -24,6 +24,12 @@ CI runs `rustsec/audit-check` against the RustSec database on every push. Its fi
 
 The audit also reports warnings, not failures: `paste` (unmaintained) and `lru` (unsound advisories, from the TUI dependency tree). They are transitive and not patched by Wai; check the CI log for the current list.
 
+## Releases
+
+Pushing a tag `v*` runs `.github/workflows/release.yml`: tests, release builds for `aarch64-apple-darwin`, `x86_64-apple-darwin` (cross-built, not run in CI) and `x86_64-unknown-linux-gnu`, tarballs with SHA-256 files, and a GitHub **pre-release**. macOS binaries are ad-hoc signed only. Developer ID signing and notarization are not done: they need Apple credentials stored as CI secrets, which have not been set up.
+
+A Homebrew formula lives in `ivantokar/homebrew-tap` (`Formula/wai.rb`).
+
 ## Not done
 
-Prebuilt binaries, signing or notarization, Homebrew formula, a release workflow and a changelog. These need a release decision by the maintainer.
+Notarization, Linux arm64, Windows, a changelog. While this repository is private, release assets and the formula's download URL are not reachable by anyone else.
