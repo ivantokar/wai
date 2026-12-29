@@ -151,3 +151,24 @@ fn clear_worktree_purges_content_and_bumps_generation() {
     s.clear_worktree(&reg.worktree_id).unwrap();
     assert_eq!((s.count("source_records").unwrap(), s.count("events").unwrap()), (0, 0));
 }
+
+#[cfg(unix)]
+#[test]
+fn every_file_in_the_data_directory_is_owner_only_including_wal_sidecars() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let d = tempfile::tempdir().unwrap();
+    // a database left by an earlier build with a permissive mode is tightened
+    let db = d.path().join("wai.sqlite3");
+    std::fs::write(&db, b"").unwrap();
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut s = Store::open(d.path()).unwrap();
+    let r = repo();
+    s.register(&git::locate(r.path()).unwrap(), true).unwrap(); // a write: WAL and SHM exist now
+    let files: Vec<_> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.path()).collect();
+    assert!(files.iter().any(|f| f.to_string_lossy().ends_with("-wal")), "the test must exercise a sidecar: {files:?}");
+    for f in &files {
+        assert_eq!(mode(f), 0o600, "{} must be owner-only", f.display());
+    }
+    assert_eq!(mode(d.path()), 0o700);
+}

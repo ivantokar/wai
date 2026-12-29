@@ -144,6 +144,28 @@ fn private_dir(p: &Path) -> Result<()> {
     Ok(std::fs::create_dir_all(p)?)
 }
 
+/// Create the database file owner-only before SQLite opens it, so the -wal and -shm sidecars inherit
+/// the restrictive mode, and tighten a file left over from an earlier build.
+#[cfg(unix)]
+fn private_file(p: &Path) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(p)?;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+    for ext in ["-wal", "-shm"] {
+        let mut side = p.as_os_str().to_owned();
+        side.push(ext);
+        let side = PathBuf::from(side);
+        if side.exists() {
+            std::fs::set_permissions(&side, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}
+#[cfg(not(unix))]
+fn private_file(_p: &Path) -> Result<()> {
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registration {
     pub project_id: String,
@@ -174,8 +196,12 @@ fn bytes_path(b: Vec<u8>) -> PathBuf {
 impl Store {
     pub fn open(root: &Path) -> Result<Store> {
         private_dir(root)?;
-        let conn = Connection::open(root.join("wai.sqlite3"))?;
-        Self::init(conn)
+        let db = root.join("wai.sqlite3");
+        private_file(&db)?;
+        let conn = Connection::open(&db)?;
+        let store = Self::init(conn)?;
+        private_file(&db)?; // sidecars created by WAL mode
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Store> {
