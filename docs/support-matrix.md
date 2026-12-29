@@ -11,4 +11,4 @@
 
 Support means "these combinations were exercised by the automated tests above". Other versions may work but are not claimed. Provider history formats are internal to those tools and can change; unknown record kinds are skipped and counted, never stored.
 
-Not measured (deferred by the maintainer): performance, memory, database size, hook latency under load.
+Performance, memory, database size and hook latency were measured on macOS arm64 only, see `docs/benchmarks.md`; Linux was not measured.

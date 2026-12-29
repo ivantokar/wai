@@ -172,19 +172,33 @@ impl Store {
         for wt in worktrees {
             loop {
                 let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let rows: Vec<(String, String, Option<String>, String)> = {
+                let last: i64 = tx.query_row("SELECT COALESCE((SELECT last_rowid FROM search_progress WHERE worktree_id=?1),0)", [wt], |r| r.get(0))?;
+                // events are indexed in rowid order: only the range above the high-water mark is examined
+                let rows: Vec<(i64, String, String, Option<String>, String)> = {
                     let mut st = tx.prepare(
-                        "SELECT e.key, e.kind, e.occurred_at, e.payload FROM events e JOIN source_records r ON r.key = e.record_key
-                         WHERE r.worktree_id = ?1 AND NOT EXISTS (SELECT 1 FROM search_indexed s WHERE s.event_key = e.key)
+                        "SELECT e.rowid, e.key, e.kind, e.occurred_at, e.payload FROM events e JOIN source_records r ON r.key = e.record_key
+                         WHERE e.rowid > ?3 AND r.worktree_id = ?1 AND NOT EXISTS (SELECT 1 FROM search_indexed s WHERE s.event_key = e.key)
                          ORDER BY e.rowid LIMIT ?2",
                     )?;
-                    let it = st.query_map(rusqlite::params![wt, BATCH], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                    let it = st.query_map(rusqlite::params![wt, BATCH, last], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
                     it.collect::<std::result::Result<_, _>>()?
                 };
                 if rows.is_empty() {
+                    // everything is indexed (also true for a database created before the high-water mark
+                    // existed): record the mark once so later calls stay a cheap range scan
+                    if last == 0 {
+                        tx.execute(
+                            "INSERT INTO search_progress(worktree_id, last_rowid)
+                             SELECT ?1, MAX(e.rowid) FROM events e JOIN source_records r ON r.key = e.record_key WHERE r.worktree_id = ?1 HAVING MAX(e.rowid) IS NOT NULL
+                             ON CONFLICT(worktree_id) DO UPDATE SET last_rowid = MAX(last_rowid, excluded.last_rowid)",
+                            [wt],
+                        )?;
+                    }
+                    tx.commit()?;
                     break;
                 }
-                for (key, kind, at, payload) in &rows {
+                let top = rows.iter().map(|r| r.0).max().unwrap_or(last);
+                for (_, key, kind, at, payload) in &rows {
                     let p: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
                     let provider = p["provider"].as_str();
                     let session = p["native_session_id"].as_str();
@@ -196,6 +210,7 @@ impl Store {
                     }
                     tx.execute("INSERT OR IGNORE INTO search_indexed(event_key, worktree_id) VALUES (?1,?2)", rusqlite::params![key, wt])?;
                 }
+                tx.execute("INSERT INTO search_progress(worktree_id, last_rowid) VALUES (?1,?2) ON CONFLICT(worktree_id) DO UPDATE SET last_rowid=excluded.last_rowid", rusqlite::params![wt, top])?;
                 total += rows.len();
                 tx.commit()?;
             }
@@ -209,22 +224,26 @@ impl Store {
         for wt in worktrees {
             tx.execute("DELETE FROM search_fts WHERE worktree_id=?1", [wt])?;
             tx.execute("DELETE FROM search_indexed WHERE worktree_id=?1", [wt])?;
+            tx.execute("DELETE FROM search_progress WHERE worktree_id=?1", [wt])?;
         }
         tx.commit()?;
         self.index_pending(worktrees)
     }
 
     pub fn search_coverage(&self, worktrees: &[String]) -> Result<Coverage> {
-        let (mut retained, mut indexed) = (0i64, 0i64);
+        let (mut pending, mut indexed) = (0i64, 0i64);
         for wt in worktrees {
-            retained += self.conn.query_row("SELECT COUNT(*) FROM events e JOIN source_records r ON r.key=e.record_key WHERE r.worktree_id=?1", [wt], |r| r.get::<_, i64>(0))?;
-            indexed += self.conn.query_row(
-                "SELECT COUNT(*) FROM search_indexed s WHERE s.worktree_id=?1 AND EXISTS (SELECT 1 FROM events e WHERE e.key = s.event_key)",
+            // indexed rows come from an index-only count; pending is a range scan above the high-water mark
+            indexed += self.conn.query_row("SELECT COUNT(*) FROM search_indexed WHERE worktree_id=?1", [wt], |r| r.get::<_, i64>(0))?;
+            pending += self.conn.query_row(
+                "SELECT COUNT(*) FROM events e JOIN source_records r ON r.key = e.record_key
+                 WHERE e.rowid > COALESCE((SELECT last_rowid FROM search_progress WHERE worktree_id=?1),0)
+                   AND r.worktree_id=?1 AND NOT EXISTS (SELECT 1 FROM search_indexed s WHERE s.event_key = e.key)",
                 [wt],
                 |r| r.get::<_, i64>(0),
             )?;
         }
-        Ok(Coverage { retained_events: retained, indexed_events: indexed, pending_events: (retained - indexed).max(0) })
+        Ok(Coverage { retained_events: indexed + pending, indexed_events: indexed, pending_events: pending })
     }
 
     /// Search the given (already authorized) worktrees. Callers decide scope; nothing outside it is

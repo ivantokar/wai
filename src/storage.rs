@@ -109,6 +109,16 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         tokenize = 'unicode61 remove_diacritics 2'
     );
     ",
+), (
+    5,
+    "
+    -- High-water mark of the search index per worktree: events are indexed in rowid order, so
+    -- 'what is pending' is a range scan instead of an anti-join over the whole history.
+    CREATE TABLE search_progress (
+        worktree_id TEXT PRIMARY KEY,
+        last_rowid INTEGER NOT NULL
+    );
+    ",
 )];
 
 pub struct Store {
@@ -536,7 +546,7 @@ impl Store {
     }
 
     pub fn count(&self, table: &str) -> Result<i64> {
-        const TABLES: &[&str] = &["projects", "worktrees", "source_streams", "source_records", "events", "artifacts", "source_checkpoints", "inbox", "search_indexed", "search_fts"];
+        const TABLES: &[&str] = &["projects", "worktrees", "source_streams", "source_records", "events", "artifacts", "source_checkpoints", "inbox", "search_indexed", "search_fts", "search_progress"];
         if !TABLES.contains(&table) {
             return Err(Error::Invalid(format!("unknown table {table}")));
         }
@@ -557,6 +567,7 @@ impl Store {
         tx.execute("DELETE FROM inbox WHERE worktree_id=?1", [worktree_id])?;
         tx.execute("DELETE FROM search_fts WHERE worktree_id=?1", [worktree_id])?;
         tx.execute("DELETE FROM search_indexed WHERE worktree_id=?1", [worktree_id])?;
+        tx.execute("DELETE FROM search_progress WHERE worktree_id=?1", [worktree_id])?;
         tx.execute(
             "UPDATE worktrees SET authorization_generation = authorization_generation + 1, collect_history = 0, live_capture = 0 WHERE id=?1",
             [worktree_id],

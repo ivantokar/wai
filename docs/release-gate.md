@@ -61,3 +61,5 @@ Still open and unmeasured: benchmarks, packaging and dependency review, develope
 2026-12-29: packaging review started: dependency licenses reviewed (all permissive), release build checked in CI, advisory check added. See `docs/packaging.md`. Prebuilt binaries and distribution remain undone.
 
 2026-12-29: v0.0.1 pre-release published by CI (macOS arm64 and x86_64, Linux x86_64; ad-hoc signed, not notarized). Homebrew formula proposed in ivantokar/homebrew-tap#5. Documentation site live at https://ivantokar.com/oss/wai/ with the terminal theme.
+
+2026-12-29: benchmarks measured and recorded in `docs/benchmarks.md`. They found and fixed O(history) search overhead (migration 5) and unbounded line buffering. Remaining known limit: `changes` and the graph load all events of a checkout (1.1 GB at 396k events).

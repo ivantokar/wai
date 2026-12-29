@@ -80,6 +80,30 @@ fn worktree_for(cwd: &str, wts: &[(String, PathBuf)]) -> Option<String> {
 }
 
 /// Import (or incrementally resume) one provider file. Only complete lines are committed.
+/// Read one newline-terminated record without ever holding more than `max + 1` bytes: the rest of an
+/// oversized record is consumed and counted, not buffered. Returns the bytes consumed and whether the
+/// record ended with a newline (false at EOF in the middle of a record).
+fn read_record(reader: &mut impl std::io::BufRead, buf: &mut Vec<u8>, max: usize) -> std::io::Result<(usize, bool)> {
+    let mut total = 0usize;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok((total, false));
+        }
+        let (take, found) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (chunk.len(), false),
+        };
+        let room = (max + 1).saturating_sub(buf.len());
+        buf.extend_from_slice(&chunk[..take.min(room)]);
+        reader.consume(take);
+        total += take;
+        if found {
+            return Ok((total, true));
+        }
+    }
+}
+
 pub fn import_file(store: &mut Store, provider: Provider, path: &Path) -> Result<Report> {
     let mut rep = Report::default();
     let wts = store.authorized_worktrees()?;
@@ -118,16 +142,16 @@ pub fn import_file(store: &mut Store, provider: Provider, path: &Path) -> Result
     let mut line = Vec::new();
     loop {
         line.clear();
-        let n = reader.read_until(b'\n', &mut line)?;
-        if n == 0 || line.last() != Some(&b'\n') {
+        let (n, complete) = read_record(&mut reader, &mut line, MAX_LINE)?;
+        if n == 0 || !complete {
             break; // EOF or a partially written last line: not committed yet
         }
         ordinal += 1;
         let this_off = offset;
         offset += n as u64;
         rep.records_seen += 1;
-        let parsed: Parsed = if line.len() > MAX_LINE {
-            rep.diagnostics.push(Diagnostic { ordinal, kind: "oversized_record", detail: format!("{} bytes", line.len()) });
+        let parsed: Parsed = if n > MAX_LINE {
+            rep.diagnostics.push(Diagnostic { ordinal, kind: "oversized_record", detail: format!("{n} bytes") });
             Parsed::default()
         } else {
             match serde_json::from_slice::<Value>(&line) {
@@ -243,5 +267,37 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>, want: &dyn Fn(&Path) -> bool) {
             Ok(t) if t.is_file() && want(&p) => out.push(p),
             _ => {} // symlinks are not followed
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_record;
+    use std::io::{BufReader, Cursor};
+
+    #[test]
+    fn an_oversized_record_is_counted_but_never_buffered_whole() {
+        // 3 MiB record between two small ones, read through a tiny reader buffer
+        let mut data = b"small\n".to_vec();
+        data.extend(std::iter::repeat_n(b'x', 3 * 1024 * 1024));
+        data.extend(b"\nlast\n");
+        let mut r = BufReader::with_capacity(4096, Cursor::new(data));
+        let mut buf = Vec::new();
+        assert_eq!(read_record(&mut r, &mut buf, 1024).unwrap(), (6, true));
+        assert_eq!(buf, b"small\n");
+        buf.clear();
+        let (n, complete) = read_record(&mut r, &mut buf, 1024).unwrap();
+        assert_eq!((n, complete), (3 * 1024 * 1024 + 1, true));
+        assert!(buf.len() <= 1025, "held {} bytes of a record over the limit", buf.len());
+        buf.clear();
+        assert_eq!(read_record(&mut r, &mut buf, 1024).unwrap(), (5, true));
+        assert_eq!(buf, b"last\n");
+        buf.clear();
+        assert_eq!(read_record(&mut r, &mut buf, 1024).unwrap(), (0, false), "EOF");
+        // an unterminated oversized tail is also bounded and reported as incomplete
+        let mut r = BufReader::with_capacity(4096, Cursor::new(vec![b'y'; 500_000]));
+        buf.clear();
+        assert_eq!(read_record(&mut r, &mut buf, 1024).unwrap(), (500_000, false));
+        assert!(buf.len() <= 1025);
     }
 }

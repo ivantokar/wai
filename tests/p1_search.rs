@@ -268,3 +268,36 @@ fn events_without_a_known_time_are_excluded_by_date_filters_and_counted() {
     assert!(dated.hits.iter().all(|h| h.occurred_at.is_some()));
     assert!(dated.unknown_time_excluded >= 1, "excluded matches are reported, not silently dropped");
 }
+
+#[test]
+fn pending_is_tracked_by_a_high_water_mark_and_survives_new_events_and_legacy_databases() {
+    let data = tempfile::tempdir().unwrap();
+    let mut s = Store::open(data.path()).unwrap();
+    let r = repo(&mut s);
+    let ids = vec![r.wt.clone()];
+    load(&mut s, &r, "s1", "first prompt about alpha", "2026-12-01T10:00:00Z");
+    assert!(s.search_coverage(&ids).unwrap().pending_events > 0);
+    assert!(s.index_pending(&ids).unwrap() > 0);
+    let c = s.search_coverage(&ids).unwrap();
+    assert_eq!((c.pending_events, c.retained_events), (0, c.indexed_events));
+    assert_eq!(s.index_pending(&ids).unwrap(), 0, "nothing to do the second time");
+    // new events after the mark are seen as pending, then indexed, and are searchable
+    load(&mut s, &r, "s2", "second prompt about bravo", "2026-12-02T10:00:00Z");
+    let c = s.search_coverage(&ids).unwrap();
+    assert!(c.pending_events > 0 && c.retained_events == c.indexed_events + c.pending_events);
+    assert!(s.index_pending(&ids).unwrap() > 0);
+    assert_eq!(s.search(&ids, &q("bravo")).unwrap().hits.len(), 1);
+    assert_eq!(s.search(&ids, &q("alpha")).unwrap().hits.len(), 1);
+    // a database from before the mark existed (index rows, no progress row): still exact, mark restored
+    rusqlite::Connection::open(data.path().join("wai.sqlite3")).unwrap().execute("DELETE FROM search_progress", []).unwrap();
+    assert_eq!(s.search_coverage(&ids).unwrap().pending_events, 0);
+    assert_eq!(s.index_pending(&ids).unwrap(), 0);
+    assert_eq!(s.count("search_progress").unwrap(), 1, "the mark is recorded once everything is indexed");
+    // clearing removes the mark, so a re-imported history is indexed from the start (rowids restart)
+    s.clear_worktree(&r.wt).unwrap();
+    assert_eq!(s.count("search_progress").unwrap(), 0);
+    s.set_collect_history(&r.wt, true).unwrap();
+    load(&mut s, &r, "s3", "third prompt about charlie", "2026-12-03T10:00:00Z");
+    assert!(s.index_pending(&ids).unwrap() > 0);
+    assert_eq!(s.search(&ids, &q("charlie")).unwrap().hits.len(), 1);
+}
