@@ -18,9 +18,10 @@ Install (pre-release): `brew install ivantokar/tap/wai`, or download an archive 
 
 ```sh
 cargo build --release
-wai register --yes      # explicit, per checkout
-wai import              # reads ~/.codex and ~/.claude history for registered checkouts only
-wai changes             # or: wai tui, wai sessions, wai changes --json
+cd your-repo
+wai                     # first run: guided setup (register, import history, optional live capture), then the interactive view
+wai changes             # plain output for scripts: wai changes --json, wai sessions, wai search WORDS
+wai init --yes          # non-interactive setup: register and import, never touches agent configuration
 ```
 
 Research evidence behind the design: `research/`. Frozen minimal contract: `docs/contract/`.

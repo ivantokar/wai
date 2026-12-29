@@ -8,14 +8,14 @@ use wai::{git, graph, provenance, render, search, storage, Result};
     name = "wai",
     version,
     about = "See why the code changed",
-    after_help = "First run, inside a Git checkout:\n  wai register --yes   register this checkout (nothing is collected before this)\n  wai import           read existing Claude Code / Codex history for it\n  wai changes          current changes with the evidence behind them\n  wai search WORDS     search prompts, commands and patches\n  wai status           what is registered and how many events were collected\n\nOptional, for new sessions as they happen: wai hooks install --provider claude --yes, then wai live on."
+    after_help = "Run `wai` with no command inside a Git checkout to open the interactive view.\nOn first run it guides you through setup (the same as `wai init`); nothing is collected before you agree.\nScripting: `wai init --yes`, then `wai changes`, `wai search WORDS`, `wai status`."
 )]
 struct Cli {
     /// Run as if started in this directory
     #[arg(short = 'C', global = true)]
     dir: Option<PathBuf>,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -184,7 +184,12 @@ enum Cmd {
         off: bool,
     },
     /// Interactive view of changes and their evidence
-    Tui,
+    /// Guided setup for this checkout: register, import history, optionally enable live capture (also what a bare `wai` offers on first run)
+    Init {
+        /// Non-interactive: register and import history, without prompts and without touching agent configuration
+        #[arg(long)]
+        yes: bool,
+    },
     /// Show the recorded sessions (prompts and edit actions) for the current checkout
     Sessions,
     /// Import existing local agent history for registered checkouts (idempotent, incremental)
@@ -268,18 +273,136 @@ fn run_tui(mut app: wai::tui::App) -> Result<()> {
     res
 }
 
+
+fn run_import(provider: Option<&str>, file: Option<&std::path::Path>) -> Result<()> {
+            let mut store = storage::Store::open(&storage::data_root()?)?;
+            let drained = wai::capture::drain(&mut store, 10_000)?;
+            if drained > 0 {
+                println!("drained {drained} captured hook record(s)");
+            }
+            let providers: Vec<Provider> = match provider {
+                None => vec![Provider::Codex, Provider::Claude],
+                Some("codex") => vec![Provider::Codex],
+                Some("claude") => vec![Provider::Claude],
+                Some(o) => return Err(wai::Error::Invalid(format!("unknown provider {o}"))),
+            };
+            let (mut files, mut records, mut events, mut unscoped) = (0u64, 0u64, 0usize, 0u64);
+            for p in providers {
+                let paths = match file {
+                    Some(f) => vec![f.to_path_buf()],
+                    None => ingest::discover(p),
+                };
+                for path in paths {
+                    let r = ingest::import_file(&mut store, p, &path)?;
+                    files += 1;
+                    records += r.records_new;
+                    events += r.events_new;
+                    unscoped += r.stalled_unauthorized_at.is_some() as u64;
+                    for d in r.diagnostics.iter().filter(|d| d.kind != "unauthorized_scope") {
+                        eprintln!("{}:{}: {} {}", path.display(), d.ordinal, d.kind, d.detail);
+                    }
+                }
+            }
+            println!("files {files}, new records {records}, new events {events}, outside registered checkouts (metadata only) {unscoped}");
+    Ok(())
+}
+
+fn open_ui(cwd: &std::path::Path) -> Result<()> {
+    let (store, wt, top) = open_scope(cwd)?;
+    let cmp = provenance::inspect(&store, &wt, &top)?;
+    let mut app = wai::tui::App::new(cmp);
+    app.set_grapher(tui_grapher(storage::Store::open(&storage::data_root()?)?, wt.clone(), top.clone()));
+    app.set_searcher(tui_searcher(store, wt));
+    run_tui(app)
+}
+
+fn ask(question: &str, default_yes: bool) -> Result<bool> {
+    use std::io::{BufRead, Write};
+    print!("{question} {} ", if default_yes { "[Y/n]" } else { "[y/N]" });
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    if std::io::stdin().lock().read_line(&mut line)? == 0 {
+        return Ok(false);
+    }
+    Ok(match line.trim().to_lowercase().as_str() {
+        "" => default_yes,
+        "y" | "yes" | "т" | "так" => true,
+        _ => false,
+    })
+}
+
+/// Guided setup. Every step needs an explicit yes; `--yes` covers only registration and history import
+/// (never agent configuration).
+fn run_init(cwd: &std::path::Path, yes: bool) -> Result<()> {
+    let loc = git::locate(cwd)?;
+    let mut store = storage::Store::open(&storage::data_root()?)?;
+    let top = loc.toplevel.display().to_string();
+    let known = store.register(&loc, false).is_ok();
+    if !known {
+        println!("Wai links Git changes to what coding agents did, using local history only.\nNothing leaves this machine, and nothing is collected before you agree.\n\nCheckout: {top}");
+        if !(yes || ask("Register this checkout?", false)?) {
+            println!("Not registered. Nothing was changed.");
+            return Ok(());
+        }
+        store.register(&loc, true)?;
+        println!("registered {top}");
+    }
+    let reg = store.register(&loc, false)?;
+    let have_events = store.scope_status()?.iter().any(|sc| sc.toplevel == loc.toplevel && sc.events > 0);
+    drop(store);
+    if !have_events && (yes || ask("Import existing Claude Code / Codex history for this checkout?", true)?) {
+        run_import(None, None)?;
+    }
+    if !yes {
+        if let Ok(path) = default_hook_config("claude") {
+            if ask(&format!("Capture new Claude Code sessions live? This adds hook entries to {} (reversible with `wai hooks uninstall`).", path.display()), false)? {
+                let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+                let n = wai::capture::install(&path, &exe, "claude")?;
+                let mut store = storage::Store::open(&storage::data_root()?)?;
+                store.set_live_capture(&reg.worktree_id, true)?;
+                println!("added {n} hook entr{}; live capture enabled", if n == 1 { "y" } else { "ies" });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bare `wai`: the interactive view, preceded by guided setup the first time in a checkout.
+fn home(cwd: &std::path::Path) -> Result<()> {
+    use std::io::IsTerminal;
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        use clap::CommandFactory;
+        Cli::command().print_help()?;
+        println!();
+        return Ok(());
+    }
+    let loc = git::locate(cwd).map_err(|_| wai::Error::Invalid("not inside a Git checkout; cd into one, or run `wai discover <folder>`".into()))?;
+    let mut store = storage::Store::open(&storage::data_root()?)?;
+    let registered = store.register(&loc, false).is_ok();
+    drop(store);
+    if !registered {
+        run_init(cwd, false)?;
+        if storage::Store::open(&storage::data_root()?)?.register(&loc, false).is_err() {
+            return Ok(());
+        }
+    }
+    open_ui(cwd)
+}
+
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let cwd = match cli.dir {
         Some(d) => d,
         None => std::env::current_dir()?,
     };
-    if matches!(cli.cmd, Cmd::Pause | Cmd::Resume | Cmd::History { .. } | Cmd::Clear { .. } | Cmd::Remove { .. }) {
+    let Some(cmd) = cli.cmd else { return home(&cwd) };
+    if matches!(cmd, Cmd::Pause | Cmd::Resume | Cmd::History { .. } | Cmd::Clear { .. } | Cmd::Remove { .. }) {
         let loc = git::locate(&cwd)?;
         let mut store = storage::Store::open(&storage::data_root()?)?;
         let reg = store.register(&loc, false).map_err(|_| wai::Error::Invalid(format!("{} is not registered", loc.toplevel.display())))?;
         let w = &reg.worktree_id;
-        match cli.cmd {
+        match cmd {
             Cmd::Pause => store.set_paused(w, true)?,
             Cmd::Resume => store.set_paused(w, false)?,
             Cmd::History { state } => store.set_collect_history(w, state == "on")?,
@@ -291,7 +414,7 @@ fn run() -> Result<()> {
         println!("ok");
         return Ok(());
     }
-    match cli.cmd {
+    match cmd {
         Cmd::Register { yes } => {
             let loc = git::locate(&cwd)?;
             let mut store = storage::Store::open(&storage::data_root()?)?;
@@ -553,49 +676,12 @@ fn run() -> Result<()> {
             store.set_live_capture(&reg.worktree_id, !off)?;
             println!("live capture {} for {}", if off { "disabled" } else { "enabled" }, loc.toplevel.display());
         }
-        Cmd::Tui => {
-            let (store, wt, top) = open_scope(&cwd)?;
-            let cmp = provenance::inspect(&store, &wt, &top)?;
-            let mut app = wai::tui::App::new(cmp);
-            app.set_grapher(tui_grapher(storage::Store::open(&storage::data_root()?)?, wt.clone(), top.clone()));
-            app.set_searcher(tui_searcher(store, wt));
-            run_tui(app)?;
-        }
         Cmd::Sessions => {
             let (store, wt, _) = open_scope(&cwd)?;
             print!("{}", render::sessions(&store.events_detailed(&wt)?));
         }
-        Cmd::Import { provider, file } => {
-            let mut store = storage::Store::open(&storage::data_root()?)?;
-            let drained = wai::capture::drain(&mut store, 10_000)?;
-            if drained > 0 {
-                println!("drained {drained} captured hook record(s)");
-            }
-            let providers: Vec<Provider> = match provider.as_deref() {
-                None => vec![Provider::Codex, Provider::Claude],
-                Some("codex") => vec![Provider::Codex],
-                Some("claude") => vec![Provider::Claude],
-                Some(o) => return Err(wai::Error::Invalid(format!("unknown provider {o}"))),
-            };
-            let (mut files, mut records, mut events, mut unscoped) = (0u64, 0u64, 0usize, 0u64);
-            for p in providers {
-                let paths = match &file {
-                    Some(f) => vec![f.clone()],
-                    None => ingest::discover(p),
-                };
-                for path in paths {
-                    let r = ingest::import_file(&mut store, p, &path)?;
-                    files += 1;
-                    records += r.records_new;
-                    events += r.events_new;
-                    unscoped += r.stalled_unauthorized_at.is_some() as u64;
-                    for d in r.diagnostics.iter().filter(|d| d.kind != "unauthorized_scope") {
-                        eprintln!("{}:{}: {} {}", path.display(), d.ordinal, d.kind, d.detail);
-                    }
-                }
-            }
-            println!("files {files}, new records {records}, new events {events}, outside registered checkouts (metadata only) {unscoped}");
-        }
+        Cmd::Import { provider, file } => run_import(provider.as_deref(), file.as_deref())?,
+        Cmd::Init { yes } => run_init(&cwd, yes)?,
     }
     Ok(())
 }

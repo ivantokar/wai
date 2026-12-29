@@ -15,7 +15,7 @@
 ## Known limits
 
 - Codex agent statements (`AgentMessage` items) are stored and searchable; Codex reasoning items are never stored. Events imported before 2026-12-29 lack the Codex session id until the history is cleared and re-imported.
-- TUI: `Ctrl+F` in `wai tui` (or `wai search --tui TERMS`) opens a search screen for the current checkout: type, `Enter` runs, `Up/Down` select, `Esc` or `Ctrl+F` returns to the changes view with query and results kept. Filters, groups and pagination are CLI-only for now.
+- TUI: `Ctrl+F` in `wai` (or `wai search --tui TERMS`) opens a search screen for the current checkout: type, `Enter` runs, `Up/Down` select, `Esc` or `Ctrl+F` returns to the changes view with query and results kept. Filters, groups and pagination are CLI-only for now.
 - Intent text of edit requests that never produced a reported effect is not indexed.
 - Group search labels results with the checkout path; same paths in different members do not collide (tested).
 - **Not measured.** One observation only, not a benchmark: on one developer's four repositories (9,012 events, debug build) the index held 3,805 documents (2.9 MB of text), the first indexing plus a query took about 0.6 s, a repeat query about 0.05 s, and a full rebuild of one repository about 0.3 s. No performance claim is made.
