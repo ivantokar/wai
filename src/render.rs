@@ -30,6 +30,7 @@ fn side(s: Side) -> &'static str {
         Side::Staged => "staged",
         Side::Unstaged => "unstaged",
         Side::Untracked => "untracked",
+        Side::Committed => "committed",
     }
 }
 
@@ -67,6 +68,40 @@ fn file(out: &mut String, f: &FileReport) {
     }
 }
 
+/// One display line for an event that matters in a session overview, or None.
+fn event_line(e: &EventRow) -> Option<String> {
+    Some(match e.kind.as_str() {
+        "message.user" => format!("prompt: {}", inline(e.payload["text"].as_str().unwrap_or("").lines().next().unwrap_or(""))),
+        "message.agent" => format!("agent: {}", inline(e.payload["text"].as_str().unwrap_or("").lines().next().unwrap_or(""))),
+        "file.edit.requested" => format!("edit requested: {}", e.payload["targets"].as_array().map_or("unknown targets".into(), |t| t.iter().filter_map(|x| x["rel_path"].as_str().or(x["path"].as_str())).collect::<Vec<_>>().join(", "))),
+        "file.edit.completed" => "edit result reported".to_string(),
+        "command.completed" => format!("command exit {}: {}", e.payload["exit_code"], inline(e.payload["command"].as_str().unwrap_or(""))),
+        "tool.completed" if e.payload["outcome"] == "denied" || e.payload["outcome"] == "failed" => format!("tool {}", e.payload["outcome"].as_str().unwrap_or("")),
+        _ => return None,
+    })
+}
+
+/// Sessions as turns: each user prompt with the actions that followed it, newest last.
+pub fn turns(events: &[EventRow]) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    let mut stream = "";
+    for e in events {
+        let Some(line) = event_line(e) else { continue };
+        let new_stream = e.stream_id != stream;
+        stream = &e.stream_id;
+        if e.kind == "message.user" {
+            let first = e.payload["text"].as_str().unwrap_or("").lines().next().unwrap_or("");
+            let title: String = inline(first).chars().take(70).collect();
+            out.push((format!("#{} {title}", e.ordinal), vec![line]));
+        } else if out.is_empty() || new_stream {
+            out.push((format!("#{} (no prompt recorded)", e.ordinal), vec![line]));
+        } else if let Some(last) = out.last_mut() {
+            last.1.push(line);
+        }
+    }
+    out
+}
+
 pub fn sessions(events: &[EventRow]) -> String {
     let mut out = String::new();
     let mut stream = "";
@@ -75,14 +110,7 @@ pub fn sessions(events: &[EventRow]) -> String {
             stream = &e.stream_id;
             let _ = writeln!(out, "stream {}", &stream[..8]);
         }
-        let line = match e.kind.as_str() {
-            "message.user" => format!("prompt: {}", inline(e.payload["text"].as_str().unwrap_or("").lines().next().unwrap_or(""))),
-            "file.edit.requested" => format!("edit requested: {}", e.payload["targets"].as_array().map_or("unknown targets".into(), |t| t.iter().filter_map(|x| x["rel_path"].as_str().or(x["path"].as_str())).collect::<Vec<_>>().join(", "))),
-            "file.edit.completed" => "edit result reported".to_string(),
-            "command.completed" => format!("command exit {}: {}", e.payload["exit_code"], inline(e.payload["command"].as_str().unwrap_or(""))),
-            "tool.completed" if e.payload["outcome"] == "denied" || e.payload["outcome"] == "failed" => format!("tool {}", e.payload["outcome"].as_str().unwrap_or("")),
-            _ => continue,
-        };
+        let Some(line) = event_line(e) else { continue };
         let _ = writeln!(out, "  #{:<4} {line}", e.ordinal);
     }
     if out.is_empty() {

@@ -255,6 +255,8 @@ fn run_tui(mut app: wai::tui::App) -> Result<()> {
                     KeyCode::Char('c') if ctrl => Key::Quit,
                     KeyCode::Char(c) if !ctrl => Key::Char(c),
                     KeyCode::Esc => Key::Esc,
+                    KeyCode::Tab => Key::Tab,
+                    KeyCode::BackTab => Key::BackTab,
                     KeyCode::Enter => Key::Enter,
                     KeyCode::Backspace => Key::Backspace,
                     KeyCode::Down => Key::Down,
@@ -312,6 +314,10 @@ fn open_ui(cwd: &std::path::Path) -> Result<()> {
     let cmp = provenance::inspect(&store, &wt, &top)?;
     let mut app = wai::tui::App::new(cmp);
     app.set_grapher(tui_grapher(storage::Store::open(&storage::data_root()?)?, wt.clone(), top.clone()));
+    let commits = git::log(&top, 200)?;
+    let (cstore, cwt, ctop) = (storage::Store::open(&storage::data_root()?)?, wt.clone(), top.clone());
+    app.set_commits(commits, Box::new(move |sha| provenance::inspect_commit(&cstore, &cwt, &ctop, sha).map_err(|e| e.to_string())));
+    app.set_turns(render::turns(&store.events_detailed(&wt)?));
     app.set_searcher(tui_searcher(store, wt));
     run_tui(app)
 }

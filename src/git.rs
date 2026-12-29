@@ -5,7 +5,7 @@ use std::process::Command;
 
 /// Run an allowlisted read-only Git command in `cwd`.
 pub fn run(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    const ALLOWED: &[&str] = &["rev-parse", "diff", "status", "ls-files", "cat-file"];
+    const ALLOWED: &[&str] = &["rev-parse", "diff", "status", "ls-files", "cat-file", "log", "show"];
     let sub = args.first().copied().unwrap_or("");
     if !ALLOWED.contains(&sub) {
         return Err(Error::Git(format!("subcommand not allowlisted: {sub}")));
@@ -131,4 +131,25 @@ pub fn discover(root: &Path, depth: usize) -> Result<Discovery> {
     }
     out.candidates.sort();
     Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct Commit {
+    pub sha: String,
+    pub author: String,
+    pub date: String,
+    pub subject: String,
+}
+
+/// Latest commits of the current branch (bounded). A repository without commits has an empty history.
+pub fn log(top: &Path, limit: usize) -> Result<Vec<Commit>> {
+    let n = format!("-n{}", limit.min(1000));
+    let Ok(out) = run(top, &["log", &n, "--no-color", "--format=%H%x1f%an%x1f%aI%x1f%s"]) else { return Ok(Vec::new()) };
+    Ok(String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|l| {
+            let mut p = l.split('\u{1f}');
+            Some(Commit { sha: p.next()?.to_string(), author: p.next()?.to_string(), date: p.next()?.to_string(), subject: p.next()?.to_string() })
+        })
+        .collect())
 }

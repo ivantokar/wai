@@ -16,6 +16,8 @@ pub enum Side {
     Unstaged,
     Staged,
     Untracked,
+    /// Part of an existing commit (history view), not of the working tree.
+    Committed,
 }
 
 /// One contiguous change: removed/added lines with the old-file position of the first affected line.
@@ -552,4 +554,24 @@ pub fn inspect(store: &Store, worktree_id: &str, top: &Path) -> Result<Compariso
     let mut attempts = collect_attempts(&events);
     attempts.retain(|a| !explained.contains(a.reference.event_key.as_str()));
     Ok(Comparison { id, files, attempts })
+}
+
+/// Contextual diff of one existing commit (against its first parent; the root commit against nothing),
+/// classified with the same evidence rules as the working tree. Read-only; `rev` must be a hex object id.
+pub fn inspect_commit(store: &Store, worktree_id: &str, top: &Path, rev: &str) -> Result<Comparison> {
+    if rev.len() < 7 || rev.len() > 64 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(crate::Error::Invalid("not a commit id".into()));
+    }
+    let events = store.events_detailed(worktree_id)?;
+    let reported = collect_reported(&events);
+    let out = git::run(top, &["show", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0", "--format=", "-m", "--first-parent", rev])?;
+    let mut h = Sha256::new();
+    h.update(rev.as_bytes());
+    h.update(&out);
+    let files = parse_unified(&String::from_utf8_lossy(&out))
+        .into_iter()
+        .map(|(path, blocks, unsupported)| classify_file(top, &path, Side::Committed, &blocks, &reported, &events, unsupported))
+        .collect();
+    let id: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Comparison { id, files, attempts: Vec::new() })
 }

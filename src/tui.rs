@@ -1,11 +1,12 @@
 //! Minimal Ratatui interface: changes list on the left, evidence detail on the right.
+use crate::git::Commit;
 use crate::provenance::{Comparison, FileReport, HunkReport};
 use crate::graph::{self, Graph, Root};
 use crate::search::{Hit, Page};
 use crate::render::inline as safe;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Text};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
@@ -25,7 +26,31 @@ pub struct App {
     notice: String,
     /// where Esc from the graph returns to
     graph_from: Mode,
+    tab: Tab,
+    commits: Vec<Commit>,
+    commit_list: ListState,
+    commit_loader: Option<CommitLoader>,
+    turns: Vec<(String, Vec<String>)>,
+    turn_list: ListState,
+    /// while a commit's changes are shown, the working-tree view is parked here
+    saved: Option<Parked>,
+    /// heading of the changes list (changes of the working tree, or of one commit)
+    title: String,
 }
+
+type Rows = Vec<(usize, Option<usize>)>;
+type Parked = (Comparison, Rows, ListState);
+
+/// The three top-level views, like lazygit's panels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Changes,
+    Commits,
+    Sessions,
+}
+
+/// Computes the evidence-qualified changes of one commit. Errors are shown as a notice.
+pub type CommitLoader = Box<dyn FnMut(&str) -> std::result::Result<Comparison, String>>;
 
 /// Builds the graph for a root. Errors are shown as a notice, never panic.
 pub type Grapher = Box<dyn FnMut(Root) -> std::result::Result<Graph, String>>;
@@ -75,6 +100,9 @@ pub enum Key {
     Search,
     /// open the evidence graph for the current selection (`g`, or Ctrl+G in search)
     Graph,
+    /// next / previous top-level view
+    Tab,
+    BackTab,
 }
 
 impl App {
@@ -90,7 +118,7 @@ impl App {
         if !rows.is_empty() {
             state.select(Some(0));
         }
-        App { cmp, rows, state, show_help: false, mode: Mode::Changes, search: SearchState::default(), searcher: None, grapher: None, graphs: Vec::new(), notice: String::new(), graph_from: Mode::Changes }
+        App { cmp, rows, state, show_help: false, mode: Mode::Changes, search: SearchState::default(), searcher: None, grapher: None, graphs: Vec::new(), notice: String::new(), graph_from: Mode::Changes, tab: Tab::Changes, commits: Vec::new(), commit_list: ListState::default(), commit_loader: None, turns: Vec::new(), turn_list: ListState::default(), saved: None, title: "Changes".into() }
     }
 
     pub fn set_searcher(&mut self, s: Searcher) {
@@ -99,6 +127,82 @@ impl App {
 
     pub fn set_grapher(&mut self, g: Grapher) {
         self.grapher = Some(g);
+    }
+
+    pub fn set_commits(&mut self, commits: Vec<Commit>, loader: CommitLoader) {
+        self.commit_list.select(if commits.is_empty() { None } else { Some(0) });
+        self.commits = commits;
+        self.commit_loader = Some(loader);
+    }
+
+    pub fn set_turns(&mut self, turns: Vec<(String, Vec<String>)>) {
+        self.turn_list.select(if turns.is_empty() { None } else { Some(turns.len() - 1) });
+        self.turns = turns;
+    }
+
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    fn rows_of(cmp: &Comparison) -> Vec<(usize, Option<usize>)> {
+        let mut rows = Vec::new();
+        for (i, f) in cmp.files.iter().enumerate() {
+            rows.push((i, None));
+            for h in 0..f.hunks.len() {
+                rows.push((i, Some(h)));
+            }
+        }
+        rows
+    }
+
+    /// Show one commit's changes in the changes view, parking the working-tree view.
+    fn enter_commit(&mut self) {
+        let Some(c) = self.commit_list.selected().and_then(|i| self.commits.get(i)).cloned() else { return };
+        let Some(loader) = self.commit_loader.as_mut() else {
+            self.notice = "history is not available here".into();
+            return;
+        };
+        match loader(&c.sha) {
+            Ok(cmp) => {
+                let rows = Self::rows_of(&cmp);
+                let mut state = ListState::default();
+                if !rows.is_empty() {
+                    state.select(Some(0));
+                }
+                let old = (std::mem::replace(&mut self.cmp, cmp), std::mem::replace(&mut self.rows, rows), std::mem::replace(&mut self.state, state));
+                self.saved = Some(old);
+                self.title = format!("Commit {}", &c.sha[..c.sha.len().min(8)]);
+            }
+            Err(e) => self.notice = format!("could not load commit: {e}"),
+        }
+    }
+
+    fn leave_commit(&mut self) {
+        if let Some((cmp, rows, state)) = self.saved.take() {
+            self.cmp = cmp;
+            self.rows = rows;
+            self.state = state;
+            self.title = "Changes".into();
+        }
+    }
+
+    fn set_tab(&mut self, t: Tab) {
+        self.leave_commit();
+        self.tab = t;
+    }
+
+    fn cycle_tab(&mut self, step: i32) {
+        let order = [Tab::Changes, Tab::Commits, Tab::Sessions];
+        let i = order.iter().position(|t| *t == self.tab).unwrap_or(0) as i32;
+        self.set_tab(order[(i + step).rem_euclid(3) as usize]);
+    }
+
+    fn move_in(list: &mut ListState, len: usize, down: bool) {
+        if len == 0 {
+            return;
+        }
+        let cur = list.selected().unwrap_or(0);
+        list.select(Some(if down { (cur + 1).min(len - 1) } else { cur.saturating_sub(1) }));
     }
 
     /// Root of the exploration for what is selected right now.
@@ -239,7 +343,11 @@ impl App {
             return self.handle_graph(k);
         }
         if k == Key::Graph || (k == Key::Char('g') && self.mode == Mode::Changes) {
-            self.open_graph();
+            if self.mode == Mode::Changes && (self.tab != Tab::Changes || self.saved.is_some()) {
+                self.notice = "the graph is available for current changes (Changes view)".into();
+            } else {
+                self.open_graph();
+            }
             return false;
         }
         if k == Key::Search {
@@ -249,8 +357,37 @@ impl App {
         if self.mode == Mode::Search {
             return self.handle_search(k);
         }
+        match k {
+            Key::Tab | Key::Char(']') => {
+                self.cycle_tab(1);
+                return false;
+            }
+            Key::BackTab | Key::Char('[') => {
+                self.cycle_tab(-1);
+                return false;
+            }
+            Key::Char('1') => {
+                self.set_tab(Tab::Changes);
+                return false;
+            }
+            Key::Char('2') => {
+                self.set_tab(Tab::Commits);
+                return false;
+            }
+            Key::Char('3') => {
+                self.set_tab(Tab::Sessions);
+                return false;
+            }
+            _ => {}
+        }
+        match (self.tab, self.saved.is_some()) {
+            (Tab::Commits, false) => return self.handle_list(k, Tab::Commits),
+            (Tab::Sessions, _) => return self.handle_list(k, Tab::Sessions),
+            _ => {}
+        }
         let n = self.rows.len();
         match k {
+            Key::Esc if self.saved.is_some() => self.leave_commit(),
             Key::Esc | Key::Char('q') => return true,
             Key::Char('j') => return self.handle(Key::Down),
             Key::Char('k') => return self.handle(Key::Up),
@@ -264,6 +401,21 @@ impl App {
         false
     }
 
+    /// Keys of the commit list and the session list.
+    fn handle_list(&mut self, k: Key, tab: Tab) -> bool {
+        let len = if tab == Tab::Commits { self.commits.len() } else { self.turns.len() };
+        match k {
+            Key::Quit | Key::Char('q') => return true,
+            Key::Esc => self.set_tab(Tab::Changes),
+            Key::Help | Key::Char('?') => self.show_help = !self.show_help,
+            Key::Down | Key::Char('j') => Self::move_in(if tab == Tab::Commits { &mut self.commit_list } else { &mut self.turn_list }, len, true),
+            Key::Up | Key::Char('k') => Self::move_in(if tab == Tab::Commits { &mut self.commit_list } else { &mut self.turn_list }, len, false),
+            Key::Enter if tab == Tab::Commits => self.enter_commit(),
+            _ => {}
+        }
+        false
+    }
+
     fn selected(&self) -> Option<(&FileReport, Option<&HunkReport>)> {
         let (fi, hi) = *self.rows.get(self.state.selected()?)?;
         let f = &self.cmp.files[fi];
@@ -272,7 +424,7 @@ impl App {
 
     fn detail(&self) -> Text<'static> {
         let mut lines: Vec<Line> = Vec::new();
-        let Some((f, h)) = self.selected() else { return Text::from("No changes in this checkout.") };
+        let Some((f, h)) = self.selected() else { return Text::from(if self.saved.is_some() { "This commit changes no files." } else { "No changes in this checkout." }) };
         lines.push(Line::styled(safe(&f.path), Style::new().add_modifier(Modifier::BOLD)));
         if let Some(u) = f.unsupported {
             lines.push(Line::from(format!("unsupported comparison: {u}")));
@@ -439,8 +591,31 @@ impl App {
         if self.mode == Mode::Search {
             return self.draw_search(f);
         }
-        let outer = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(3), Constraint::Length(1)]).split(f.area());
+        let rows3 = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).split(f.area());
+        f.render_widget(Paragraph::new(self.tab_bar()), rows3[0]);
+        let outer = [rows3[1], rows3[2]];
         let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(40), Constraint::Percentage(60)]).split(outer[0]);
+        match (self.tab, self.saved.is_some()) {
+            (Tab::Commits, false) => self.draw_commits(f, &cols),
+            (Tab::Sessions, _) => self.draw_sessions(f, &cols),
+            _ => self.draw_changes(f, &cols),
+        }
+        let footer = if self.show_help { "j/k or arrows: move   Tab or 1/2/3: switch view   Enter: open commit   Esc: back   g: evidence graph   Ctrl+F: search   q: quit   Attribution is inferred unless marked observed" } else { "j/k move  Tab views  Enter open  g graph  Ctrl+F search  ? help  q quit" };
+        let footer = if self.notice.is_empty() { footer.to_string() } else { safe(&self.notice) };
+        f.render_widget(Paragraph::new(footer), outer[1]);
+    }
+
+    fn tab_bar(&self) -> Line<'static> {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for (i, (t, name)) in [(Tab::Changes, "Changes"), (Tab::Commits, "Commits"), (Tab::Sessions, "Sessions")].into_iter().enumerate() {
+            let style = if t == self.tab { Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { Style::new().fg(Color::DarkGray) };
+            spans.push(Span::styled(format!(" {} {name} ", i + 1), style));
+            spans.push(Span::raw(" "));
+        }
+        Line::from(spans)
+    }
+
+    fn draw_changes(&mut self, f: &mut Frame, cols: &[Rect]) {
         let items: Vec<ListItem> = self
             .rows
             .iter()
@@ -457,12 +632,42 @@ impl App {
                 }
             })
             .collect();
-        let list = List::new(items).block(Block::default().borders(Borders::ALL).title("Changes")).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        let list = List::new(items).block(Block::default().borders(Borders::ALL).title(self.title.clone())).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         f.render_stateful_widget(list, cols[0], &mut self.state);
         let detail = Paragraph::new(self.detail()).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title("Evidence"));
         f.render_widget(detail, cols[1]);
-        let footer = if self.show_help { "j/k or arrows: move   g: evidence graph   Ctrl+F: search   ?: help   q: quit   Attribution is inferred unless marked observed" } else { "j/k move  g graph  Ctrl+F search  ? help  q quit" };
-        let footer = if self.notice.is_empty() { footer.to_string() } else { safe(&self.notice) };
-        f.render_widget(Paragraph::new(footer), outer[1]);
+    }
+
+    fn draw_commits(&mut self, f: &mut Frame, cols: &[Rect]) {
+        let items: Vec<ListItem> = self
+            .commits
+            .iter()
+            .map(|c| ListItem::new(Line::from(vec![Span::styled(format!("{} ", &c.sha[..c.sha.len().min(7)]), Style::new().fg(Color::Yellow)), Span::raw(safe(&c.subject))])))
+            .collect();
+        let list = List::new(items).block(Block::default().borders(Borders::ALL).title("Commits")).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        f.render_stateful_widget(list, cols[0], &mut self.commit_list);
+        let text = match self.commit_list.selected().and_then(|i| self.commits.get(i)) {
+            Some(c) => Text::from(vec![
+                Line::styled(safe(&c.subject), Style::new().add_modifier(Modifier::BOLD)),
+                Line::from(format!("commit {}", safe(&c.sha))),
+                Line::from(format!("author {}", safe(&c.author))),
+                Line::from(format!("date   {}", safe(&c.date))),
+                Line::from(""),
+                Line::styled("Enter: show this commit's changes with their evidence. Esc: back.", Style::new().fg(Color::DarkGray)),
+            ]),
+            None => Text::from("No commits in this checkout yet."),
+        };
+        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title("Commit")), cols[1]);
+    }
+
+    fn draw_sessions(&mut self, f: &mut Frame, cols: &[Rect]) {
+        let items: Vec<ListItem> = self.turns.iter().map(|(t, _)| ListItem::new(safe(t))).collect();
+        let list = List::new(items).block(Block::default().borders(Borders::ALL).title("Sessions (prompts)")).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        f.render_stateful_widget(list, cols[0], &mut self.turn_list);
+        let text = match self.turn_list.selected().and_then(|i| self.turns.get(i)) {
+            Some((_, lines)) => Text::from(lines.iter().map(|l| Line::from(safe(l))).collect::<Vec<_>>()),
+            None => Text::from("No recorded agent sessions for this checkout yet. Run `wai import`, or enable live capture."),
+        };
+        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title("What the agent did")), cols[1]);
     }
 }
