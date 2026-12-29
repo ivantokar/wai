@@ -4,7 +4,7 @@ use crate::graph::{self, Graph, Root};
 use crate::search::{Hit, Page};
 use crate::render::inline as safe;
 use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Text};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
@@ -281,14 +281,15 @@ impl App {
             Some(h) => {
                 lines.push(Line::from(format!("old line {}  -{} +{}", h.block.old_pos, h.block.removed.len(), h.block.added.len())));
                 for l in &h.block.removed {
-                    lines.push(Line::from(format!("-{}", safe(l))));
+                    lines.push(Line::styled(format!("-{}", safe(l)), Style::new().fg(Color::Red)));
                 }
                 for l in &h.block.added {
-                    lines.push(Line::from(format!("+{}", safe(l))));
+                    lines.push(Line::styled(format!("+{}", safe(l)), Style::new().fg(Color::Green)));
                 }
                 if h.unknown {
                     lines.push(Line::from(""));
-                    lines.push(Line::from("Unknown: no supported evidence links this change to a recorded action."));
+                    lines.push(Line::styled("Unknown: no supported evidence links this change to a recorded action.", Style::new().fg(Color::Yellow)));
+                    lines.push(Line::styled("Wai only knows what a hook captured or what is in Claude Code / Codex history for this checkout. Edits made before Wai was set up, by other tools, or by hand have no evidence.", Style::new().fg(Color::DarkGray)));
                 }
                 h.claims.iter().collect::<Vec<_>>()
             }
@@ -449,11 +450,12 @@ impl App {
             .map(|(fi, hi)| {
                 let file = &self.cmp.files[*fi];
                 match hi {
-                    None => ListItem::new(format!("{} ({:?})", safe(&file.path), file.side)),
+                    None => ListItem::new(Line::styled(format!("{} ({:?})", safe(&file.path), file.side), Style::new().add_modifier(Modifier::BOLD))),
                     Some(h) => {
                         let hunk = &file.hunks[*h];
                         let tag = hunk.claims.iter().find(|c| c.claim == "current_attribution").map_or(if hunk.unknown { "unknown" } else { "candidate" }, |c| c.status);
-                        ListItem::new(format!("  hunk @{} [{tag}]", hunk.block.old_pos))
+                        let colour = match tag { "unknown" => Color::DarkGray, "candidate" => Color::Yellow, _ => Color::Cyan };
+                        ListItem::new(Line::from(vec![format!("  hunk @{} ", hunk.block.old_pos).into(), ratatui::text::Span::styled(format!("[{tag}]"), Style::new().fg(colour))]))
                     }
                 }
             })
