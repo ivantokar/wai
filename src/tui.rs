@@ -280,12 +280,9 @@ impl App {
         let claims = match h {
             Some(h) => {
                 lines.push(Line::from(format!("old line {}  -{} +{}", h.block.old_pos, h.block.removed.len(), h.block.added.len())));
-                for l in &h.block.removed {
-                    lines.push(Line::styled(format!("-{}", safe(l)), Style::new().fg(Color::Red)));
-                }
-                for l in &h.block.added {
-                    lines.push(Line::styled(format!("+{}", safe(l)), Style::new().fg(Color::Green)));
-                }
+                let clean = |v: &[String]| v.iter().map(|l| safe(l)).collect::<Vec<String>>();
+                lines.extend(crate::highlight::lines(&f.path, &clean(&h.block.removed), '-', Color::Red));
+                lines.extend(crate::highlight::lines(&f.path, &clean(&h.block.added), '+', Color::Green));
                 if h.unknown {
                     lines.push(Line::from(""));
                     lines.push(Line::styled("Unknown: no supported evidence links this change to a recorded action.", Style::new().fg(Color::Yellow)));
