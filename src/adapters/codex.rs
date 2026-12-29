@@ -7,6 +7,8 @@ pub struct State {
     pub cwd: Option<String>,
     pub turn_id: Option<String>,
     pub sidechain: bool,
+    /// native session id from session_meta; stamped on every event so sessions can be filtered and linked
+    pub session_id: Option<String>,
 }
 
 /// Parse `*** Add|Update|Delete File: path` (and `*** Move to:`) headers of the apply_patch DSL.
@@ -64,6 +66,7 @@ pub fn parse_line(v: &Value, st: &mut State) -> Parsed {
     match t {
         "session_meta" => {
             st.cwd = p["cwd"].as_str().map(str::to_owned);
+            st.session_id = p["id"].as_str().map(str::to_owned);
             st.sidechain = p["thread_source"].as_str() == Some("guardian_review");
             out.events.push(ev(
                 "session.started",
@@ -108,6 +111,13 @@ pub fn parse_line(v: &Value, st: &mut State) -> Parsed {
         other => out.skipped = Some(other.to_owned()),
     }
     out.cwd = st.cwd.clone();
+    if let Some(sid) = &st.session_id {
+        for e in &mut out.events {
+            if e.payload["native_session_id"].is_null() {
+                e.payload["native_session_id"] = json!(sid);
+            }
+        }
+    }
     out
 }
 
@@ -159,6 +169,15 @@ fn item_completed(p: &Value, st: &State, at: Option<String>, out: &mut Parsed) {
             let (text, truncated) = bound(&text, MAX_PROMPT);
             out.events.push(ev("message.user", format!("message:user:{id}"), at,
                 json!({"native_message_id": id, "turn_id": turn, "text": text, "truncated": truncated})));
+        }
+        "AgentMessage" => {
+            // a recorded statement of the agent, not a verified rationale; reasoning items are never stored
+            let text: String = item["content"].as_array().map(|a| a.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+            if !text.trim().is_empty() {
+                let (text, truncated) = bound(&text, 16 * 1024);
+                out.events.push(ev("message.agent", format!("message:agent:{id}"), at,
+                    json!({"native_message_id": id, "turn_id": turn, "text": text, "truncated": truncated})));
+            }
         }
         "FileChange" => {
             let mut changes: Vec<Value> = Vec::new();

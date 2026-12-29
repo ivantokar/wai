@@ -54,4 +54,6 @@ Delivered after the MVP gate: historical search (`docs/search.md`, CLI and TUI),
 
 **Maintainer decision: file-state snapshots are not collected.** Consequently these are out of scope and not planned: verification trail (#9, needs the state a check ran against), historical state replay (#10 sections 4-5, needs before/after file states), superseded/reverted lineage in the graph, and any upgrade of current attribution beyond `inferred`. The graph and search keep working on retained events and say so explicitly (`gap:` lines).
 
-Still open and unmeasured: benchmarks, packaging and dependency review, developer evaluation, Codex fork/subagent sessions, Codex agent statements in search, group graphs, `paths`/`affected` graph queries.
+Still open and unmeasured: benchmarks, packaging and dependency review, developer evaluation, Codex fork/subagent sessions, group graphs, `paths`/`affected` graph queries.
+
+2026-12-29: Codex `AgentMessage` items are now stored (and searchable); all Codex events carry the native session id.

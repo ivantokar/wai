@@ -14,7 +14,7 @@
 
 ## Known limits
 
-- Codex agent statements are not extracted by the adapter yet, so they cannot be searched (prompts, commands, paths and patches are).
+- Codex agent statements (`AgentMessage` items) are stored and searchable; Codex reasoning items are never stored. Events imported before 2026-12-29 lack the Codex session id until the history is cleared and re-imported.
 - TUI: `Ctrl+F` in `wai tui` (or `wai search --tui TERMS`) opens a search screen for the current checkout: type, `Enter` runs, `Up/Down` select, `Esc` or `Ctrl+F` returns to the changes view with query and results kept. Filters, groups and pagination are CLI-only for now.
 - Intent text of edit requests that never produced a reported effect is not indexed.
 - Group search labels results with the checkout path; same paths in different members do not collide (tested).
