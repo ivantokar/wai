@@ -4,7 +4,12 @@ use wai::ingest::{self, Provider};
 use wai::{git, graph, provenance, render, search, storage, Result};
 
 #[derive(Parser)]
-#[command(name = "wai", version, about = "See why the code changed")]
+#[command(
+    name = "wai",
+    version,
+    about = "See why the code changed",
+    after_help = "First run, inside a Git checkout:\n  wai register --yes   register this checkout (nothing is collected before this)\n  wai import           read existing Claude Code / Codex history for it\n  wai changes          current changes with the evidence behind them\n  wai search WORDS     search prompts, commands and patches\n  wai status           what is registered and how many events were collected\n\nOptional, for new sessions as they happen: wai hooks install --provider claude --yes, then wai live on."
+)]
 struct Cli {
     /// Run as if started in this directory
     #[arg(short = 'C', global = true)]
@@ -296,6 +301,7 @@ fn run() -> Result<()> {
                 if r.newly_registered { "registered" } else { "already registered" },
                 loc.toplevel.display(), r.project_id, r.worktree_id
             );
+            println!("\nnext: `wai import` reads existing agent history for this checkout, then `wai changes`.");
         }
         Cmd::Status => {
             let store = storage::Store::open(&storage::data_root()?)?;
@@ -492,6 +498,10 @@ fn run() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&c).map_err(|e| wai::Error::Invalid(e.to_string()))?);
             } else {
                 print!("{}", render::changes(&c));
+                let collected = store.scope_status()?.iter().find(|sc| sc.toplevel == top).map_or(0, |sc| sc.events);
+                if collected == 0 {
+                    eprintln!("note: no evidence has been collected for this checkout yet. Run `wai import` to read existing agent history (or `wai hooks install` for live capture).");
+                }
             }
         }
         Cmd::Pause | Cmd::Resume => unreachable!("handled in lifecycle"),
