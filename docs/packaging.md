@@ -20,7 +20,9 @@ Re-run: `cargo metadata --format-version 1` and inspect each package's `license`
 
 ## Security advisories
 
-CI runs `rustsec/audit-check` against the RustSec database on every push. It was not run locally (`cargo-audit` is not installed here), so no clean result is claimed until the first CI run reports.
+CI runs `rustsec/audit-check` against the RustSec database on every push. Its first run (2026-12-29) found RUSTSEC-2026-0459 in the bundled SQLite of `libsqlite3-sys` 0.30.1: a database opened together with a crafted sibling `-wal` file can return uninitialized memory. Fixed by upgrading `rusqlite` 0.32 to 0.41 (bundled SQLite 3.54.1, `libsqlite3-sys` 0.39.1); all tests pass unchanged. Wai opens only its own database, but the fix removes the exposure anyway.
+
+The audit also reports warnings, not failures: `paste` (unmaintained) and `lru` (unsound advisories, from the TUI dependency tree). They are transitive and not patched by Wai; check the CI log for the current list.
 
 ## Not done
 
