@@ -34,6 +34,10 @@ A Homebrew formula lives in `ivantokar/homebrew-tap` (`Formula/wai.rb`).
 
 The CI-built macOS arm64 archive was downloaded, its SHA-256 checked, and run end to end on a disposable repository (register, import, changes, search, graph, groups, clear, JSON); the data file was 0600. The Homebrew formula was installed and `brew test`ed from a temporary local tap pointed at the archive, then removed. This found two defects, both fixed: the database file was created 0644 (fixed in v0.0.2) and the formula looked for the binary in a subdirectory Homebrew had already stripped. Not run locally: the Linux and macOS x86_64 binaries.
 
+## Distribution decision
+
+Wai is distributed through Homebrew (`brew install ivantokar/tap/wai`). Homebrew installs the binary without the download quarantine flag, so Gatekeeper does not block it and Apple notarization is not needed. The maintainer decided on 2026-12-29 not to enrol in the Apple Developer Program. Release archives are ad-hoc signed, with a published SHA-256. A person who downloads a tarball by hand must clear the quarantine flag (`xattr -d com.apple.quarantine wai`). The Developer ID and notarization branch in `release.yml` stays dormant: it only runs if the five `APPLE_*` secrets are configured, and it has never been exercised.
+
 ## Not done
 
-Notarization, Linux arm64, Windows, a changelog. While this repository is private, release assets and the formula's download URL are not reachable by anyone else.
+Notarization (by decision), Linux arm64, Windows, a changelog, and evaluation by real developers.
