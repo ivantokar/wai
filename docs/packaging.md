@@ -26,7 +26,7 @@ The audit also reports warnings, not failures: `paste` (unmaintained) and `lru` 
 
 ## Releases
 
-Pushing a tag `v*` runs `.github/workflows/release.yml`: tests, release builds for `aarch64-apple-darwin`, `x86_64-apple-darwin` (cross-built, not run in CI) and `x86_64-unknown-linux-gnu`, tarballs with SHA-256 files, and a GitHub **pre-release**. macOS binaries are ad-hoc signed only. Developer ID signing and notarization are not done: they need Apple credentials stored as CI secrets, which have not been set up.
+Pushing a tag `v*` runs `.github/workflows/release.yml`: tests, release builds for `aarch64-apple-darwin`, `x86_64-apple-darwin` (cross-built, not run in CI) and `x86_64-unknown-linux-gnu`, tarballs with SHA-256 files, and a GitHub **pre-release**. macOS binaries are signed with Developer ID and notarized when these repository secrets exist, and are ad-hoc signed (not notarized) otherwise: `APPLE_DEVELOPER_ID_P12_BASE64` and `APPLE_DEVELOPER_ID_P12_PASSWORD` (a Developer ID Application certificate exported as .p12), `APPLE_NOTARY_KEY_P8_BASE64`, `APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER_ID` (an App Store Connect API key). The secrets are not set yet, so every release so far is ad-hoc signed, and the signing and notarization branch of the workflow has **not been run**. A bare command-line binary cannot be stapled; Gatekeeper checks the notarization ticket online.
 
 A Homebrew formula lives in `ivantokar/homebrew-tap` (`Formula/wai.rb`).
 

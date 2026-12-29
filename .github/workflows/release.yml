@@ -21,9 +21,37 @@ jobs:
       - run: cargo test --locked
         if: matrix.target != 'x86_64-apple-darwin'
       - run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Ad-hoc sign (macOS)
+      - name: Sign and notarize (macOS)
         if: runner.os == 'macOS'
-        run: codesign --force --sign - target/${{ matrix.target }}/release/wai
+        env:
+          CERT_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          ASC_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          bin=target/${{ matrix.target }}/release/wai
+          if [ -z "$CERT_P12_BASE64" ] || [ -z "$ASC_KEY_P8_BASE64" ]; then
+            echo "Apple signing secrets are not configured: ad-hoc signing only (not notarized)."
+            codesign --force --sign - "$bin"
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/release.keychain-db"; pw="$(uuidgen)"
+          echo "$CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$pw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$pw" "$kc"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pw" "$kc"
+          security list-keychains -d user -s "$kc" login.keychain-db
+          identity=$(security find-identity -v -p codesigning "$kc" | awk -F'"' '/Developer ID Application/{print $2; exit}')
+          codesign --force --options runtime --timestamp --sign "$identity" "$bin"
+          codesign --verify --strict --verbose=2 "$bin"
+          echo "$ASC_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+          ditto -c -k --keepParent "$bin" "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --key "$RUNNER_TEMP/AuthKey.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --wait
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/AuthKey.p8"
+          security delete-keychain "$kc"
       - name: Package
         run: |
           name="wai-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
@@ -49,4 +77,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --prerelease \
             --title "$GITHUB_REF_NAME" \
-            --notes "Pre-release. macOS binaries are ad-hoc signed, not notarized. See docs/packaging.md for support and limits."
+            --notes "Pre-release. See docs/packaging.md for signing status, support and limits."
