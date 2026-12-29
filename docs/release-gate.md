@@ -57,3 +57,5 @@ Delivered after the MVP gate: historical search (`docs/search.md`, CLI and TUI),
 Still open and unmeasured: benchmarks, packaging and dependency review, developer evaluation, Codex fork/subagent sessions, group graphs, `paths`/`affected` graph queries.
 
 2026-12-29: Codex `AgentMessage` items are now stored (and searchable); all Codex events carry the native session id.
+
+2026-12-29: packaging review started: dependency licenses reviewed (all permissive), release build checked in CI, advisory check added. See `docs/packaging.md`. Prebuilt binaries and distribution remain undone.
