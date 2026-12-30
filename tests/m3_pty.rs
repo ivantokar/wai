@@ -176,3 +176,37 @@ fn without_a_terminal_bare_wai_prints_help_and_the_tui_subcommand_is_gone() {
     let out = Command::new(wai).arg("tui").output().unwrap();
     assert!(!out.status.success(), "`wai tui` no longer exists");
 }
+
+#[test]
+fn every_view_and_key_works_in_the_real_binary_and_the_terminal_is_restored() {
+    let Some(py) = python() else { return };
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("r");
+    std::fs::create_dir_all(&repo).unwrap();
+    for a in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "t@example.invalid"], &["config", "user.name", "T"]] {
+        assert!(Command::new("git").current_dir(&repo).args(a).status().unwrap().success());
+    }
+    std::fs::write(repo.join("main.rs"), "fn main() {\n    println!(\"a\");\n}\n").unwrap();
+    for a in [&["add", "-A"][..], &["commit", "-qm", "first commit"]] {
+        assert!(Command::new("git").current_dir(&repo).args(a).status().unwrap().success());
+    }
+    std::fs::write(repo.join("main.rs"), "fn main() {\n    println!(\"b\");\n}\n").unwrap(); // an unexplained change
+    let data = d.path().join("data");
+    assert!(Command::new(env!("CARGO_BIN_EXE_wai")).env("WAI_DATA_ROOT", &data).arg("-C").arg(&repo).args(["register", "--yes"]).status().unwrap().success());
+    // Tab to Commits, open the commit, Esc back, Tab to Sessions, Shift+Tab, 1, help on and off, search and back,
+    // `s` with no evidence, refresh, page keys, then quit
+    let keys = r#"["\t", "\r", "\u001b", "\t", "\u001b[Z", "1", "?", "?", "/", "\u001b", "s", "r", "\u0004", "\u0015", "q"]"#;
+    let out = Command::new(py)
+        .env("HOME", d.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .args(["-c", DRIVER, env!("CARGO_BIN_EXE_wai"), repo.to_str().unwrap(), data.to_str().unwrap(), keys])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "exit {:?}, stderr {}", out.status.code(), String::from_utf8_lossy(&out.stderr));
+    let s = String::from_utf8_lossy(&out.stdout);
+    for token in ["Commits", "Sessions", "first", "Keys", "Search"] {
+        assert!(s.contains(token), "screen never showed {token:?}");
+    }
+    assert!(s.contains("\u{1b}[?1049l"), "alternate screen left");
+}
