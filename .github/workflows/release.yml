@@ -5,7 +5,22 @@ on:
 permissions:
   contents: write
 jobs:
+  # Release gate: nothing is built or published unless the tagged commit passes the dependency
+  # security audit and the full test suite. A failing advisory blocks the release; it is never skipped.
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - run: cargo test --locked
   build:
+    needs: gate
     strategy:
       matrix:
         include:
