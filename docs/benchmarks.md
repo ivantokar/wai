@@ -84,11 +84,25 @@ machine: Darwin arm64, Apple M4 Pro, rustc 1.96.0, wai 0.0.2
 | longest stored prompt | 65536 bytes (the 7 MiB record is bounded, not stored whole) |
 | peak memory | 54 MB |
 
+## Memory of `changes` and graphs: what was tried (2026-12-30, v0.1.0 preparation)
+
+The audit (#28) asked to bound memory in provenance and graph queries. Two approaches were implemented and measured on the same 396k-event synthetic checkout (50 changed files), on an otherwise idle machine:
+
+| approach | `wai changes` time | peak memory |
+| --- | --- | --- |
+| load every event, every field (v0.0.4) | 1.14 s | 1,167 MB |
+| compact load: only the event kinds the rules read, long prompt text capped (shipped) | 1.31 s | 1,173 MB |
+| select events by changed path inside SQLite (`instr` over payloads; **not shipped**) | 26.45 s | 563 MB |
+
+**Result: the memory problem is not solved.** The compact load is correct (a test proves attribution is unchanged) and costs nothing, but in this synthetic data every event kind is read by the rules and nearly every shell command mentions `src/`, so there is nothing to leave out. Selecting by path halves memory but is 20 times slower because it scans every payload; it would need an indexed path table (schema change and backfill) to be viable. The remaining cost is the in-memory representation of each event (about 3 KB for roughly 1.3 KB of stored JSON). Real histories are smaller and less uniform (the maintainer's own checkout holds about 2,000 events), but no real large history was measured. Options for later: an indexed `event_paths` table, or typed lean events instead of generic JSON values.
+
+What did improve in the same change: the Sessions view loads event keys only for events it does not display (0.76 s at 396k events), and `clear` / `remove` now scrub the database (see the privacy page).
+
 ## Reading the numbers
 
 - **Ingest** is about 4,000 to 5,000 records/s (about 2 MB/s) in one thread, and peak memory stays low (53 MB at 100k records, 141 MB at 300k). The database is about 1.3 to 1.5 KB per input record, with the search index adding roughly another 0.55 KB per event.
 - **Hook latency**: `wai capture` as a real process measured p50 about 3 ms and p95 about 7 ms, including with 8 concurrent producers; no call failed or returned a non-neutral answer; maximum observed 30 to 120 ms under contention. Inbox rows drain at about 7,000 records/s.
 - **Search** is interactive up to about 100k events (tens of milliseconds, a common term costs more because every match is ranked). At about 400k events a common-term query takes about a quarter second.
-- **Known limit: `changes` and the graph load every retained event of the checkout into memory.** At 396k events that is about 1.1 GB peak and 1.2 s for `wai changes`. This is fine for typical histories (peak 85 MB at 26k events, 383 MB at 132k) but will not scale to very large ones. Bounding that load by the files and sessions that matter is the next step and is not done.
+- **Known limit: `changes` and the graph load every retained event of the checkout into memory.** At 396k events that is about 1.1 GB peak and 1.2 s for `wai changes`. This is fine for typical histories (peak 85 MB at 26k events, 383 MB at 132k) but will not scale to very large ones. Bounding that load was attempted in v0.1.0 preparation and did not help on this data, see the section above; it is still open.
 - **Oversize**: one 7 MiB record among 4,000 small ones imports in about half a second at 55 MB peak memory; its prompt is stored bounded (64 KiB). The limit for a rejected record is 8 MiB; the 4 MiB in issue #5 was a candidate value and was not adopted.
 - Not measured: Linux, a slow or network disk, a cold cache, very long single sessions, and memory of the TUI.
