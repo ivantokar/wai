@@ -11,6 +11,12 @@ if pid == 0:
     fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
     os.environ["WAI_DATA_ROOT"] = data
     os.execv(exe, [exe, "-C", cwd])
+import signal
+def bail(*_):
+    os.kill(pid, 9)  # a stuck program must fail the test, never hang it
+    sys.exit(98)
+signal.signal(signal.SIGALRM, bail)
+signal.alarm(40)
 out = b""
 def drain(t):
     global out
@@ -115,11 +121,14 @@ fn bare_wai_guides_first_run_then_opens_the_view_and_asks_before_anything_is_col
         assert!(Command::new("git").current_dir(&repo).args(a).status().unwrap().success());
     }
     let home = d.path().join("home"); // hook prompt must never reach a real agent configuration
-    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap(); // Claude Code is "installed", so live capture is offered
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
     let wai = env!("CARGO_BIN_EXE_wai");
     let run = |data: &std::path::Path, keys: &str| {
         Command::new(py)
             .env("HOME", &home)
+            .env_remove("CLAUDE_CONFIG_DIR") // never let a test reach a real agent configuration
+            .env_remove("CODEX_HOME")
             .args(["-c", DRIVER, wai, repo.to_str().unwrap(), data.to_str().unwrap(), keys])
             .output()
             .unwrap()
@@ -136,15 +145,26 @@ fn bare_wai_guides_first_run_then_opens_the_view_and_asks_before_anything_is_col
     assert!(String::from_utf8_lossy(&out.stdout).contains("Not registered"));
     assert_eq!(status(&declined).trim(), "", "nothing registered after declining");
 
-    // register yes, import yes (nothing to import under a temp HOME), hooks no, then the view; q quits
+    // register yes, import yes (nothing to import under a temp HOME), both live-capture offers no, then the view; q quits
     let accepted = d.path().join("accepted");
-    let out = run(&accepted, r#"["y\r", "y\r", "n\r", "q"]"#);
+    let out = run(&accepted, r#"["y\r", "y\r", "n\r", "n\r", "q"]"#);
     assert!(out.status.success(), "stderr {}", String::from_utf8_lossy(&out.stderr));
     let s = String::from_utf8_lossy(&out.stdout);
-    assert!(s.contains("registered"), "wizard registers after consent: {s:?}");
+    assert!(s.contains("Registered") && s.contains("Live capture"), "wizard registers after consent and offers live capture: {s:?}");
     assert!(s.contains("\u{1b}[?1049h") && s.contains("\u{1b}[?1049l"), "view opened and left after the wizard");
     assert!(status(&accepted).contains(repo.file_name().unwrap().to_str().unwrap()));
-    assert!(!home.join(".claude").exists(), "declining live capture leaves agent configuration untouched");
+    assert!(!home.join(".claude/settings.json").exists() && !home.join(".codex/hooks.json").exists(), "declining live capture leaves agent configuration untouched");
+
+    // accepting both agents writes both hook files, and Codex's trust step is explained
+    let both = d.path().join("both");
+    let out = run(&both, r#"["y\r", "y\r", "y\r", "y\r", "q"]"#);
+    assert!(out.status.success(), "stderr {}", String::from_utf8_lossy(&out.stderr));
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("Claude Code") && s.contains("Codex") && s.contains("trust"), "both agents offered, Codex trust explained: {s:?}");
+    for f in [".claude/settings.json", ".codex/hooks.json"] {
+        let body = std::fs::read_to_string(home.join(f)).unwrap_or_default();
+        assert!(body.contains("capture"), "{f} gained a Wai hook: {body}");
+    }
 }
 
 #[test]

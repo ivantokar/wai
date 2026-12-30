@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use wai::ingest::{self, Provider};
-use wai::{git, graph, provenance, render, search, storage, Result};
+use wai::{git, graph, provenance, render, search, storage, ui::Ui, Result};
 
 #[derive(Parser)]
 #[command(
@@ -330,7 +330,13 @@ fn run_import(provider: Option<&str>, file: Option<&std::path::Path>) -> Result<
     for d in &t.diagnostics {
         eprintln!("{d}");
     }
-    println!("files {}, new records {}, new events {}, outside registered checkouts (metadata only) {}", t.files, t.records, t.events, t.unscoped);
+    let u = Ui::stdout();
+    if u.color {
+        println!("{}", u.ok(&format!("Imported {} new event(s) from {} file(s)", t.events, t.files)));
+        println!("{}", u.dim(&format!("  {} new record(s); {} file(s) belong to checkouts you have not registered (metadata only)", t.records, t.unscoped)));
+    } else {
+        println!("files {}, new records {}, new events {}, outside registered checkouts (metadata only) {}", t.files, t.records, t.events, t.unscoped);
+    }
     Ok(())
 }
 
@@ -381,7 +387,7 @@ fn open_ui(cwd: &std::path::Path) -> Result<()> {
 
 fn ask(question: &str, default_yes: bool) -> Result<bool> {
     use std::io::{BufRead, Write};
-    print!("{question} {} ", if default_yes { "[Y/n]" } else { "[y/N]" });
+    print!("{} ", Ui::stdout().confirm_prompt(question, default_yes));
     std::io::stdout().flush()?;
     let mut line = String::new();
     if std::io::stdin().lock().read_line(&mut line)? == 0 {
@@ -394,38 +400,62 @@ fn ask(question: &str, default_yes: bool) -> Result<bool> {
     })
 }
 
+/// Offer live capture for one agent, only when that agent is installed (its config folder exists).
+/// Nothing is edited without an explicit yes; Codex additionally requires the user's own trust step.
+fn offer_live_capture(u: Ui, provider: &str, label: &str, worktree_id: &str) -> Result<()> {
+    let Ok(path) = default_hook_config(provider) else { return Ok(()) };
+    if !path.parent().is_some_and(|d| d.exists()) {
+        return Ok(());
+    }
+    println!();
+    println!("{}", u.dim(&format!("Live capture records new {label} sessions as they happen. It adds hook entries to {} (undo: `wai hooks uninstall --provider {provider}`).", path.display())));
+    if !ask(&format!("Capture new {label} sessions live?"), false)? {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    let n = wai::capture::install(&path, &exe, provider)?;
+    storage::Store::open(&storage::data_root()?)?.set_live_capture(worktree_id, true)?;
+    println!("{}", u.ok(&format!("Added {n} hook entr{} for {label}; live capture is on", if n == 1 { "y" } else { "ies" })));
+    if provider == "codex" {
+        println!("{}", u.warn("Codex asks you to review and trust new hooks. Start Codex and approve them (/hooks); until then nothing is captured."));
+    }
+    Ok(())
+}
+
 /// Guided setup. Every step needs an explicit yes; `--yes` covers only registration and history import
 /// (never agent configuration).
 fn run_init(cwd: &std::path::Path, yes: bool) -> Result<()> {
+    let u = Ui::stdout();
     let loc = git::locate(cwd)?;
     let mut store = storage::Store::open(&storage::data_root()?)?;
     let top = loc.toplevel.display().to_string();
     let known = store.register(&loc, false).is_ok();
     if !known {
-        println!("Wai links Git changes to what coding agents did, using local history only.\nNothing leaves this machine, and nothing is collected before you agree.\n\nCheckout: {top}");
-        if !(yes || ask("Register this checkout?", false)?) {
-            println!("Not registered. Nothing was changed.");
+        println!("\n  {}  {}\n", u.logo(), u.dim("See why the code changed"));
+        println!("  Wai links Git changes to what coding agents did, using local history only.");
+        println!("  Nothing leaves this machine, and nothing is collected before you agree.\n");
+        println!("{}", u.kv("checkout", &top));
+        println!("\n{}", u.step(1, "Register this checkout"));
+        if !(yes || ask("Register it?", false)?) {
+            println!("{}", u.info("Not registered. Nothing was changed."));
             return Ok(());
         }
         store.register(&loc, true)?;
-        println!("registered {top}");
+        println!("{}", u.ok("Registered"));
     }
     let reg = store.register(&loc, false)?;
     let have_events = store.scope_status()?.iter().any(|sc| sc.toplevel == loc.toplevel && sc.events > 0);
     drop(store);
-    if !have_events && (yes || ask("Import existing Claude Code / Codex history for this checkout?", true)?) {
-        run_import(None, None)?;
+    if !have_events {
+        println!("\n{}", u.step(2, "Import existing agent history"));
+        if yes || ask("Read existing Claude Code and Codex history for this checkout?", true)? {
+            run_import(None, None)?;
+        }
     }
     if !yes {
-        if let Ok(path) = default_hook_config("claude") {
-            if ask(&format!("Capture new Claude Code sessions live? This adds hook entries to {} (reversible with `wai hooks uninstall`).", path.display()), false)? {
-                let exe = std::env::current_exe()?.to_string_lossy().into_owned();
-                let n = wai::capture::install(&path, &exe, "claude")?;
-                let mut store = storage::Store::open(&storage::data_root()?)?;
-                store.set_live_capture(&reg.worktree_id, true)?;
-                println!("added {n} hook entr{}; live capture enabled", if n == 1 { "y" } else { "ies" });
-            }
-        }
+        println!("\n{}", u.step(3, "Live capture (optional)"));
+        offer_live_capture(u, "claude", "Claude Code", &reg.worktree_id)?;
+        offer_live_capture(u, "codex", "Codex", &reg.worktree_id)?;
     }
     Ok(())
 }
@@ -482,21 +512,50 @@ fn run() -> Result<()> {
             let loc = git::locate(&cwd)?;
             let mut store = storage::Store::open(&storage::data_root()?)?;
             let r = store.register(&loc, yes)?;
-            println!(
-                "{} {}\nproject {}\nworktree {}",
-                if r.newly_registered { "registered" } else { "already registered" },
-                loc.toplevel.display(), r.project_id, r.worktree_id
-            );
-            println!("\nnext: `wai import` reads existing agent history for this checkout, then `wai changes`.");
+            let u = Ui::stdout();
+            if u.color {
+                println!("{}", u.ok(&format!("{} {}", if r.newly_registered { "Registered" } else { "Already registered" }, loc.toplevel.display())));
+                println!("{}", u.kv("project", &r.project_id));
+                println!("{}", u.kv("worktree", &r.worktree_id));
+                print!("{}", u.next_steps(&["wai import   read existing agent history", "wai          open the interactive view"]));
+            } else {
+                println!(
+                    "{} {}\nproject {}\nworktree {}",
+                    if r.newly_registered { "registered" } else { "already registered" },
+                    loc.toplevel.display(), r.project_id, r.worktree_id
+                );
+                println!("\nnext: `wai import` reads existing agent history for this checkout, then `wai changes`.");
+            }
         }
         Cmd::Status => {
             let store = storage::Store::open(&storage::data_root()?)?;
-            for sc in store.scope_status()? {
-                println!(
-                    "{}  history:{} live:{} paused:{}  events:{} pending:{}",
-                    sc.toplevel.display(), if sc.history { "on" } else { "off" }, if sc.live { "on" } else { "off" },
-                    if sc.paused { "yes" } else { "no" }, sc.events, sc.pending
-                );
+            let u = Ui::stdout();
+            let all = store.scope_status()?;
+            if u.color && all.is_empty() {
+                println!("{}", u.info("No checkouts registered yet. Run `wai` inside a Git checkout."));
+            }
+            for sc in all {
+                if u.color {
+                    let dot = if sc.paused { u.yellow("●") } else if sc.live { u.green("●") } else { u.dim("●") };
+                    println!(
+                        "{dot} {}  {}",
+                        u.bold(&sc.toplevel.display().to_string()),
+                        u.dim(&format!(
+                            "history {} · live {} · {} · {} events{}",
+                            if sc.history { "on" } else { "off" },
+                            if sc.live { "on" } else { "off" },
+                            if sc.paused { "paused" } else { "active" },
+                            sc.events,
+                            if sc.pending > 0 { format!(" · {} pending", sc.pending) } else { String::new() }
+                        ))
+                    );
+                } else {
+                    println!(
+                        "{}  history:{} live:{} paused:{}  events:{} pending:{}",
+                        sc.toplevel.display(), if sc.history { "on" } else { "off" }, if sc.live { "on" } else { "off" },
+                        if sc.paused { "yes" } else { "no" }, sc.events, sc.pending
+                    );
+                }
             }
         }
         Cmd::Group { cmd } => {
@@ -683,7 +742,7 @@ fn run() -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&c).map_err(|e| wai::Error::Invalid(e.to_string()))?);
             } else {
-                print!("{}", render::changes(&c));
+                print!("{}", Ui::stdout().changes(&render::changes(&c)));
                 let collected = store.scope_status()?.iter().find(|sc| sc.toplevel == top).map_or(0, |sc| sc.events);
                 if collected == 0 {
                     eprintln!("note: no evidence has been collected for this checkout yet. Run `wai import` to read existing agent history (or `wai hooks install` for live capture).");
@@ -751,7 +810,18 @@ fn run() -> Result<()> {
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("wai: {e}");
+        let u = Ui::stderr();
+        let msg = e.to_string();
+        if u.color {
+            eprintln!("{}", u.err(&msg));
+            if msg.contains("not registered") {
+                eprintln!("{}", u.dim("    Run `wai` in this checkout to set it up."));
+            } else if msg.contains("not a Git") || msg.contains("not inside a Git") {
+                eprintln!("{}", u.dim("    Wai works inside a Git checkout: cd into one, or run `wai discover <folder>`."));
+            }
+        } else {
+            eprintln!("wai: {msg}");
+        }
         std::process::exit(1);
     }
 }

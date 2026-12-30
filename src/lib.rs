@@ -13,6 +13,7 @@ pub mod search;
 pub mod shellwrite;
 pub mod storage;
 pub mod tui;
+pub mod ui;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
