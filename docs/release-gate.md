@@ -19,7 +19,7 @@ Evidence is automated tests in `tests/` (run `cargo test`; last full run: see CI
 | 13 unknown repo / revoked scope | pass | `m2_3`, `m2_4` (scope check per call, generation on inbox rows) |
 | 14 hook+importer overlap, crash | pass | overlap/concurrency (`m2_3`); SIGKILL during a 6,000-record import, retry equals the uninterrupted result (`m3_crash`); crash around inbox ack relies on the same per-record transaction, not separately killed |
 | 15 malformed/growing/rotated/oversize/credentials | pass | growing, truncated, rotated to a larger different file (`m3_gate`), malformed, oversize, credentials; redaction is best-effort, not a guarantee |
-| 16 clear/remove | pass | `m2_4`; no derived caches/indexes exist yet (FTS is P1) |
+| 16 clear/remove | pass | `m2_4`; derived search index and storage remnants covered by `p1_privacy` (canary text is not recoverable from the data files after `clear` or `remove`; not forensic erasure) |
 | 17 hostile config/filenames/transcripts | pass (lazy fetch excluded) | fsmonitor/external diff, clean/smudge filters (validated non-vacuous: plain git runs them, the adapter does not), hostile global config, hostile filenames; lazy fetch/partial clones not tested and not claimed |
 | 18 TUI states | pass | empty/no-evidence/tiny/large (12,000 rows) states, and the real binary under a pty enters and leaves the alternate screen on `q` and Esc (`m3_gate`, `m3_pty`; pty test needs python3 and is skipped without it) |
 | 19 scope switching with async results | n/a | no async refresh exists yet; revisit when TUI project switching is added |
@@ -29,9 +29,9 @@ Evidence is automated tests in `tests/` (run `cargo test`; last full run: see CI
 ## Known limitations (user-facing)
 
 - Attribution is never *observed*: exact reported-patch matches are *inferred* (CP-03). Shell-mediated edits, deletions via shell, and dynamically built `apply_patch` arguments yield file-level candidates or unknown.
-- Provider coverage rests on small controlled runs of two CLI versions; Codex hooks and Codex fork/subagent sessions are unvalidated; Claude subagent sidechains are flagged but not tested.
+- Provider coverage rests on small controlled runs of two CLI versions; Codex fork/subagent sessions are unvalidated; Claude subagent sidechains are flagged but not tested. Codex hooks need the user's own trust approval and were validated once in a disposable repository.
 - Redaction is pattern-based and best-effort.
-- No search, graph, verification trail, replay, editor integration (P1/P2).
+- Search, the evidence graph and committed-change inspection exist. Commit attribution is time-restricted and reported as a `historical_candidate`, never as proof. No verification trail, replay or editor integration (P1/P2); Wai keeps no file-state snapshots, so exact historical state cannot be reconstructed.
 
 ## Maintainer decisions (2026-12-19)
 
