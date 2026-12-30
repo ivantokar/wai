@@ -2,9 +2,10 @@
 
 Wai is pre-release. Versions below 0.1.0 may change behaviour between releases.
 
-## Unreleased
+## 0.1.1
 
 ### Changed
+- Evaluation protocol and an aggregate-only helper script for testers (`docs/evaluation/protocol.md`, `scripts/eval-aggregate.sh`).
 - The terminal Sessions view keeps the 200 most recently active sessions in memory (`wai sessions` still lists all). The synthetic benchmark has fewer than 200 sessions, so no gain shows there; a test covers the selection.
 
 ## 0.1.0
