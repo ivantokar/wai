@@ -12,7 +12,7 @@ Early implementation (pre-release). The specification lives in GitHub Issues, wh
 - [Roadmap and audit](https://github.com/ivantokar/wai/issues/11)
 - [All issues](https://github.com/ivantokar/wai/issues)
 
-Implemented so far (milestones M1.1–M1.4): checkout registration, incremental import of Codex and Claude Code history, contextual Git diff with evidence-qualified claims, plain CLI and a small TUI. No hooks, project groups, search or replay yet. Attribution is never claimed as observed: exact matches with a provider-reported patch are reported as *inferred*.
+Implemented: registration per checkout, incremental import of Codex and Claude Code history and live hook capture, contextual Git diff with evidence-qualified claims, committed-change inspection (history), full-text search, an evidence graph, project groups, and an interactive terminal view with guided first-run setup. Attribution is never claimed as observed: exact matches with a provider-reported patch are reported as *inferred*, and for existing commits only as time-qualified `historical_candidate`s. Wai keeps no file-state snapshots. See `CHANGELOG.md` and the audit in [#28](https://github.com/ivantokar/wai/issues/28).
 
 Install (pre-release): `brew install ivantokar/tap/wai`, or download an archive from the [releases](https://github.com/ivantokar/wai/releases) page (SHA-256 files included), or build from source. Documentation: https://ivantokar.com/oss/wai/
 

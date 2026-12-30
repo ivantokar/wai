@@ -16,6 +16,7 @@ A **read-time** projection over retained events and the current Git comparison. 
 | `targets` | edit request -> file | observed | intended target, not a successful change |
 | `content_match` | hunk -> reported effect | observed | exact lines equal a provider-reported patch |
 | `current_attribution` | hunk -> reported effect | **inferred** (CP-03, CP-07) | no independent before/after state or lineage is recorded |
+| `historical_candidate` | hunk of an existing commit -> reported effect | **inferred** (CP-03) | only evidence not later than the commit is kept; an earlier timestamp plus equal patch text is compatibility, not proof of causality. The graph for an open commit is built from that commit's comparison. |
 | `file_candidate` | file -> event | **inferred** (CP-04, CP-06, CP-08) | file-level only |
 | `task_context` | action -> prompt | **inferred** (G-TC1) | nearest preceding user message in the same session; adjacency, not proof the prompt caused the action |
 
