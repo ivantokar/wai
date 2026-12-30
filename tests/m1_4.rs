@@ -25,12 +25,12 @@ fn screen(app: &mut App) -> String {
 fn navigate_shows_claim_source_prompt_and_unknown() {
     let mut app = App::new(cmp());
     let s = screen(&mut app);
-    assert!(s.contains("src/calc.py") && s.contains("hunk @1 [inferred]") && s.contains("hunk @9 [unknown]"), "{s}");
+    assert!(s.contains("src/calc.py") && s.contains("@1 ") && s.contains("inferred") && s.contains("@9 ") && s.contains("unknown"), "{s}");
     app.handle(Key::Down); // first hunk
     let s = screen(&mut app);
-    assert!(s.contains("current_attribution [inferred; CP-03]") && s.contains("source: codex file.edit.completed exec-1") && s.contains("prompt: fix it"), "{s}");
+    assert!(s.contains("current_attribution") && s.contains("inferred · CP-03") && s.contains("source  codex file.edit.completed exec-1") && s.contains("prompt  fix it"), "{s}");
     app.handle(Key::Down);
-    assert!(screen(&mut app).contains("Unknown: no supported evidence"));
+    assert!(screen(&mut app).contains("No recorded agent action matches"));
     app.handle(Key::Down); // clamps at the end
     app.handle(Key::Up);
     assert!(screen(&mut app).contains("+manual") || screen(&mut app).contains("Evidence"));

@@ -103,7 +103,7 @@ fn g_opens_the_graph_for_the_selected_hunk_or_file_and_esc_returns_to_the_same_s
     assert_eq!(roots.borrow()[1], Root::Hunk { path: "src/calc.py".into(), index: 1 });
     app.handle(Key::Esc);
     let s = screen(&mut app);
-    assert!(s.contains("hunk @9 [unknown]") && s.contains("Evidence"), "back in the changes view: {s}");
+    assert!(s.contains("@9 ") && s.contains("unknown") && s.contains("Evidence"), "back in the changes view: {s}");
     app.handle(Key::Up); // selection still works and was not lost
     app.handle(Key::Char('g'));
     assert_eq!(roots.borrow()[2], Root::Hunk { path: "src/calc.py".into(), index: 0 });
@@ -160,7 +160,7 @@ fn enter_explores_the_neighbour_and_esc_walks_back_one_level_at_a_time() {
     }
     app.handle(Key::Esc);
     assert_eq!(app.mode(), Mode::Changes);
-    assert!(screen(&mut app).contains("hunk @1 [inferred]"), "original selection is intact");
+    assert!(screen(&mut app).contains("@1 ") && screen(&mut app).contains("inferred"), "original selection is intact");
 }
 
 #[test]

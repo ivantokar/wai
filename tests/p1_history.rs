@@ -112,7 +112,7 @@ fn a_committed_agent_edit_keeps_its_evidence_and_the_tabs_navigate_it() {
     let loader_store = store;
     let commits = log.clone();
     let turns = render::turns(&loader_store.events_detailed(&wt).unwrap());
-    assert!(turns.iter().any(|(t, l)| t.contains("add type annotations") && l.len() > 1), "{turns:?}");
+    assert!(turns.iter().any(|t| t.title.contains("add type annotations") && t.lines.len() > 1), "{turns:?}");
     app.set_commits(commits, Box::new(move |sha| inspect_commit(&loader_store, &cwt, &ctop, sha).map_err(|e| e.to_string())));
     app.set_turns(turns);
     assert_eq!(app.tab(), Tab::Changes);
@@ -160,7 +160,7 @@ fn refresh_brings_in_new_evidence_without_disturbing_an_open_commit_or_search() 
             return Ok(None); // nothing new on the cheap periodic check
         }
         served = true;
-        Ok(Some(Refreshed { cmp: inspect(&store, &wt, &top).unwrap(), commits: vec![], turns: vec![("#1 prompt".into(), vec!["prompt: x".into()])], status: "history on · live off · 7 events".into(), new_events: 3 }))
+        Ok(Some(Refreshed { cmp: inspect(&store, &wt, &top).unwrap(), commits: vec![], turns: vec![wai::render::Turn { title: "#1 prompt".into(), lines: vec!["prompt: x".into()], keys: vec![] }], status: "history on · live off · 7 events".into(), new_events: 3 }))
     }));
     app.tick();
     assert_eq!(calls.borrow().as_slice(), [false], "the periodic tick does the cheap check");
@@ -173,4 +173,42 @@ fn refresh_brings_in_new_evidence_without_disturbing_an_open_commit_or_search() 
     let n = calls.borrow().len();
     app.tick();
     assert_eq!(calls.borrow().len(), n, "no refresh during search");
+}
+
+#[test]
+fn s_jumps_from_a_change_to_the_session_that_holds_its_evidence() {
+    let e = setup();
+    edit_calc(&e.top);
+    let mut app = App::new(inspect(&e.store, &e.wt, &e.top).unwrap());
+    app.set_turns(render::turns(&e.store.events_detailed(&e.wt).unwrap()));
+    app.handle(Key::Down); // first hunk of src/calc.py
+    app.handle(Key::Char('s'));
+    assert_eq!(app.tab(), Tab::Sessions, "jumped to the session view");
+    // a change nothing explains stays put and says so
+    let e2 = setup();
+    fs::write(e2.top.join("src/util.py"), "x = 1\n").unwrap();
+    let mut other = App::new(inspect(&e2.store, &e2.wt, &e2.top).unwrap());
+    other.set_turns(vec![]);
+    other.handle(Key::Down);
+    other.handle(Key::Char('s'));
+    assert_eq!(other.tab(), Tab::Changes, "no evidence, no jump");
+}
+
+#[test]
+fn every_view_survives_tiny_and_narrow_terminals() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let e = setup();
+    edit_calc(&e.top);
+    let mut app = App::new(inspect(&e.store, &e.wt, &e.top).unwrap());
+    app.set_turns(render::turns(&e.store.events_detailed(&e.wt).unwrap()));
+    app.set_commits(git::log(&e.top, 5).unwrap(), Box::new(|_| Err("n/a".into())));
+    for (w, h) in [(1, 1), (10, 3), (40, 8), (79, 24), (99, 30), (100, 30), (200, 60)] {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        for keys in [&[][..], &[Key::Tab], &[Key::Tab], &[Key::Char('?')], &[Key::Char('?'), Key::Char('1'), Key::Down, Key::PageDown]] {
+            for k in keys {
+                app.handle(*k);
+            }
+            t.draw(|f| app.draw(f)).unwrap_or_else(|e| panic!("draw failed at {w}x{h}: {e}"));
+        }
+    }
 }

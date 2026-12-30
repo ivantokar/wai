@@ -81,22 +81,38 @@ fn event_line(e: &EventRow) -> Option<String> {
     })
 }
 
+/// One user prompt and what followed it. `keys` holds the key of every event in the turn (including
+/// ones that have no display line), so a change's evidence can be located in its session.
+#[derive(Debug, Clone, Default)]
+pub struct Turn {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub keys: Vec<String>,
+}
+
 /// Sessions as turns: each user prompt with the actions that followed it, newest last.
-pub fn turns(events: &[EventRow]) -> Vec<(String, Vec<String>)> {
-    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+pub fn turns(events: &[EventRow]) -> Vec<Turn> {
+    let mut out: Vec<Turn> = Vec::new();
     let mut stream = "";
     for e in events {
-        let Some(line) = event_line(e) else { continue };
         let new_stream = e.stream_id != stream;
         stream = &e.stream_id;
+        let line = event_line(e);
         if e.kind == "message.user" {
             let first = e.payload["text"].as_str().unwrap_or("").lines().next().unwrap_or("");
             let title: String = inline(first).chars().take(70).collect();
-            out.push((format!("#{} {title}", e.ordinal), vec![line]));
-        } else if out.is_empty() || new_stream {
-            out.push((format!("#{} (no prompt recorded)", e.ordinal), vec![line]));
-        } else if let Some(last) = out.last_mut() {
-            last.1.push(line);
+            out.push(Turn { title: format!("#{} {title}", e.ordinal), lines: line.into_iter().collect(), keys: vec![e.key.clone()] });
+        } else if let Some(line) = line {
+            if out.is_empty() || new_stream {
+                out.push(Turn { title: format!("#{} (no prompt recorded)", e.ordinal), lines: vec![line], keys: vec![e.key.clone()] });
+            } else if let Some(last) = out.last_mut() {
+                last.lines.push(line);
+                last.keys.push(e.key.clone());
+            }
+        } else if !new_stream {
+            if let Some(last) = out.last_mut() {
+                last.keys.push(e.key.clone());
+            }
         }
     }
     out
