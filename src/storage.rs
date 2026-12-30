@@ -220,6 +220,8 @@ impl Store {
 
     fn init(conn: Connection) -> Result<Store> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Deleted evidence must not stay readable in freed pages (clear / remove promise deletion).
+        conn.pragma_update(None, "secure_delete", "ON")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_millis(2000))?;
         let mut s = Store { conn };
@@ -535,6 +537,45 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Events for inspection and graphs: only the kinds the evidence rules read, with long prompt and
+    /// statement text capped (only the first line is ever shown). Much lighter than
+    /// [`Store::events_detailed`] on long histories; ordered the same way.
+    pub fn events_compact(&self, worktree_id: &str) -> Result<Vec<EventRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT e.key, e.kind, r.stream_id, r.ordinal,
+                    CASE WHEN e.kind IN ('message.user','message.agent') AND length(e.payload) > 4096
+                         THEN json_set(e.payload, '$.text', substr(COALESCE(json_extract(e.payload,'$.text'),''), 1, 1000))
+                         ELSE e.payload END
+             FROM events e JOIN source_records r ON r.key=e.record_key
+             WHERE r.worktree_id=?1
+               AND e.kind IN ('message.user','message.agent','file.edit.requested','file.edit.completed','tool.completed','tool.requested','command.requested','command.completed')
+             ORDER BY r.stream_id, r.ordinal, e.rowid",
+        )?;
+        let rows = st.query_map([worktree_id], |r| {
+            let payload: String = r.get(4)?;
+            Ok(EventRow { key: r.get(0)?, kind: r.get(1)?, stream_id: r.get(2)?, ordinal: r.get::<_, i64>(3)? as u64, payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null) })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Events for the session overview: display events in full, every other event as its key only
+    /// (enough to locate a change's evidence in its session). Far lighter than [`Store::events_detailed`].
+    pub fn events_for_sessions(&self, worktree_id: &str) -> Result<Vec<EventRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT e.key, e.kind, r.stream_id, r.ordinal,
+                    CASE WHEN e.kind IN ('message.user','message.agent','file.edit.requested','file.edit.completed','command.completed')
+                           OR (e.kind='tool.completed' AND COALESCE(json_extract(e.payload,'$.outcome'),'') IN ('denied','failed'))
+                         THEN e.payload ELSE 'null' END
+             FROM events e JOIN source_records r ON r.key=e.record_key
+             WHERE r.worktree_id=?1 ORDER BY r.stream_id, r.ordinal, e.rowid",
+        )?;
+        let rows = st.query_map([worktree_id], |r| {
+            let payload: String = r.get(4)?;
+            Ok(EventRow { key: r.get(0)?, kind: r.get(1)?, stream_id: r.get(2)?, ordinal: r.get::<_, i64>(3)? as u64, payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null) })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Provider-reported time of each event as Unix seconds; None when the provider gave no usable time
     /// (for example events captured by a hook). SQLite parses ISO-8601 including offsets.
     pub fn event_epochs(&self, worktree_id: &str) -> Result<std::collections::HashMap<String, Option<i64>>> {
@@ -584,6 +625,17 @@ impl Store {
         )?;
         tx.execute("DELETE FROM source_streams WHERE id NOT IN (SELECT stream_id FROM source_records)", [])?;
         tx.commit()?;
+        self.scrub()
+    }
+
+    /// Rewrite the database file and truncate the write-ahead log, so deleted text (including the FTS
+    /// index's old segments) does not linger in free pages or in `-wal`. Cost grows with the database
+    /// size, which is acceptable for an explicit `clear` / `remove`.
+    fn scrub(&self) -> Result<()> {
+        // FTS5 keeps deleted entries in old index segments until they are merged away.
+        self.conn.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')", [])?;
+        self.conn.execute_batch("VACUUM")?;
+        self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         Ok(())
     }
 
@@ -608,7 +660,7 @@ impl Store {
             tx.execute("DELETE FROM projects WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM worktrees WHERE project_id=?1)", [p])?;
         }
         tx.commit()?;
-        Ok(())
+        self.scrub()
     }
 
     pub fn inbox_len(&self) -> Result<i64> {

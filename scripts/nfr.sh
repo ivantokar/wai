@@ -12,7 +12,8 @@ echo "machine: $(uname -sm), $(sysctl -n machdep.cpu.brand_string 2>/dev/null ||
 for n in ${@:-20000 100000 300000}; do
   d=$(mktemp -d); echo; echo "### $n records"; echo "| measurement | result |"; echo "| --- | --- |"
   $TIME $BENCH ingest "$d" "$n" 2>"$d/t" ; echo "| peak memory, ingest | $(peak <"$d/t") |"
-  $TIME $BENCH query "$d" 2>"$d/t" ; echo "| peak memory, query/changes/graph | $(peak <"$d/t") |"
+  $TIME $BENCH query "$d" 2>"$d/t" ; echo "| peak memory, query/changes/graph (scoped loading) | $(peak <"$d/t") |"
+  NFR_FULL=1 $TIME $BENCH query "$d" 2>"$d/t" ; echo "| peak memory, same with every event loaded (reference) | $(peak <"$d/t") |"
   rm -rf "$d"
 done
 d=$(mktemp -d); echo; echo "### live capture (real processes)"; echo "| measurement | result |"; echo "| --- | --- |"

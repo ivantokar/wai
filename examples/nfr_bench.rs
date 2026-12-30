@@ -157,14 +157,17 @@ fn main() {
             for i in 0..50 {
                 fs::write(top.join(format!("src/f{i}.rs")), "fn a() {}\n\nfn renamed_helper() {}\n").unwrap();
             }
-            let (events, ev) = timed(|| s.events_detailed(&wt).unwrap());
-            row("load all events of the checkout", format!("{ev:.2} s ({} events)", events.len()));
+            let full = std::env::var_os("NFR_FULL").is_some(); // reference: load every event, every field
+            let (events, ev) = timed(|| if full { s.events_detailed(&wt).unwrap() } else { s.events_compact(&wt).unwrap() });
+            row(if full { "load all events, full payloads (reference)" } else { "load events for inspection (compact)" }, format!("{ev:.2} s ({} events)", events.len()));
             let (c, t) = timed(|| inspect(&s, &wt, &top).unwrap());
             row("changes: 50 changed files, matched against all evidence", format!("{t:.2} s ({} files)", c.files.len()));
             let (g, t) = timed(|| explore(&events, &c, &top, Root::Hunk { path: "src/f1.rs".into(), index: 0 }, 2).unwrap());
             row("graph depth 2 from one hunk", format!("{t:.3} s: {} nodes, {} edges, truncated {}", g.nodes.len(), g.edges.len(), g.truncated.len()));
             let (g, t) = timed(|| explore(&events, &c, &top, Root::File { path: "src/f1.rs".into() }, 4).unwrap());
             row("graph depth 4 from one file", format!("{t:.3} s: {} nodes, {} edges, truncated {}", g.nodes.len(), g.edges.len(), g.truncated.len()));
+            let (turns, t) = timed(|| s.events_for_sessions(&wt).unwrap());
+            row("session overview load", format!("{t:.2} s ({} events)", turns.len()));
         }
         "hook" => {
             let count: usize = a[3].parse().unwrap();

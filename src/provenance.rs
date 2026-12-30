@@ -518,14 +518,14 @@ fn untracked_report(top: &Path, path: &str, reported: &[Reported], events: &[Eve
 }
 
 /// Compute the contextual diff of a worktree and classify each change. Read-only.
+///
+/// Loads the compact event set (see [`Store::events_compact`]).
 pub fn inspect(store: &Store, worktree_id: &str, top: &Path) -> Result<Comparison> {
-    let events = store.events_detailed(worktree_id)?;
-    let reported = collect_reported(&events);
     let mut h = Sha256::new();
     let head = git::run(top, &["rev-parse", "--verify", "-q", "HEAD"]).unwrap_or_default();
     h.update(top.as_os_str().as_encoded_bytes());
     h.update(&head);
-    let mut files = Vec::new();
+    let mut diffs: Vec<(Side, String, Vec<Block>, Option<&'static str>)> = Vec::new();
     for (side, extra) in [(Side::Staged, Some("--cached")), (Side::Unstaged, None)] {
         let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0"];
         if let Some(x) = extra {
@@ -535,14 +535,23 @@ pub fn inspect(store: &Store, worktree_id: &str, top: &Path) -> Result<Compariso
         h.update([side as u8]);
         h.update(&out);
         for (path, blocks, unsupported) in parse_unified(&String::from_utf8_lossy(&out)) {
-            files.push(classify_file(top, &path, side, &blocks, &reported, &events, unsupported));
+            diffs.push((side, path, blocks, unsupported));
         }
     }
     let untracked = git::run(top, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     h.update(&untracked);
-    for p in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-        let path = String::from_utf8_lossy(p).into_owned();
-        files.push(untracked_report(top, &path, &reported, &events));
+    let untracked_paths: Vec<String> = untracked.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+    let mut paths: Vec<String> = diffs.iter().map(|d| d.1.clone()).chain(untracked_paths.iter().cloned()).collect();
+    paths.sort();
+    paths.dedup();
+    let events = store.events_compact(worktree_id)?;
+    let reported = collect_reported(&events);
+    let mut files = Vec::new();
+    for (side, path, blocks, unsupported) in &diffs {
+        files.push(classify_file(top, path, *side, blocks, &reported, &events, *unsupported));
+    }
+    for path in &untracked_paths {
+        files.push(untracked_report(top, path, &reported, &events));
     }
     let id: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
     // An attempt that already explains a hunk (CP-07) is not reported again as "no effect".
@@ -569,15 +578,19 @@ pub fn inspect_commit(store: &Store, worktree_id: &str, top: &Path, rev: &str) -
     if rev.len() < 7 || rev.len() > 64 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(crate::Error::Invalid("not a commit id".into()));
     }
-    let events = store.events_detailed(worktree_id)?;
     let epochs = store.event_epochs(worktree_id)?;
     let committed_at: Option<i64> = String::from_utf8_lossy(&git::run(top, &["show", "-s", "--format=%ct", rev])?).trim().parse().ok();
-    let reported = collect_reported(&events);
     let out = git::run(top, &["show", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0", "--format=", "-m", "--first-parent", rev])?;
     let mut h = Sha256::new();
     h.update(rev.as_bytes());
     h.update(&out);
-    let mut files: Vec<FileReport> = parse_unified(&String::from_utf8_lossy(&out))
+    let diffs = parse_unified(&String::from_utf8_lossy(&out));
+    let mut paths: Vec<String> = diffs.iter().map(|d| d.0.clone()).collect();
+    paths.sort();
+    paths.dedup();
+    let events = store.events_compact(worktree_id)?;
+    let reported = collect_reported(&events);
+    let mut files: Vec<FileReport> = diffs
         .into_iter()
         .map(|(path, blocks, unsupported)| classify_file(top, &path, Side::Committed, &blocks, &reported, &events, unsupported))
         .collect();

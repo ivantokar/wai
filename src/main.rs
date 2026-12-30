@@ -223,7 +223,7 @@ fn project_of(store: &mut storage::Store, cwd: &std::path::Path) -> Result<Strin
 /// Graph closure for the TUI: explores the comparison on screen (working tree or a commit) with fresh events.
 fn tui_grapher(store: storage::Store, wt: String, top: PathBuf) -> wai::tui::Grapher {
     Box::new(move |cmp, root| {
-        let events = store.events_detailed(&wt).map_err(|e| e.to_string())?;
+        let events = store.events_compact(&wt).map_err(|e| e.to_string())?;
         graph::explore(&events, cmp, &top, root, 2).map_err(|e| e.to_string())
     })
 }
@@ -366,7 +366,7 @@ fn open_ui(cwd: &std::path::Path) -> Result<()> {
         let (cstore, cwt, ctop) = (storage::Store::open(&storage::data_root()?)?, wt.clone(), top.clone());
         Box::new(move |sha| provenance::inspect_commit(&cstore, &cwt, &ctop, sha).map_err(|e| e.to_string()))
     });
-    app.set_turns(render::turns(&store.events_detailed(&wt)?));
+    app.set_turns(render::turns(&store.events_for_sessions(&wt)?));
     {
         let (rwt, rtop) = (wt.clone(), top.clone());
         app.set_refresher(Box::new(move |force| {
@@ -377,7 +377,7 @@ fn open_ui(cwd: &std::path::Path) -> Result<()> {
             }
             let store = storage::Store::open(&storage::data_root().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
             let cmp = provenance::inspect(&store, &rwt, &rtop).map_err(|e| e.to_string())?;
-            let turns = render::turns(&store.events_detailed(&rwt).map_err(|e| e.to_string())?);
+            let turns = render::turns(&store.events_for_sessions(&rwt).map_err(|e| e.to_string())?);
             let commits = git::log(&rtop, 200).map_err(|e| e.to_string())?;
             Ok(Some(wai::tui::Refreshed { cmp, commits, turns, status: collection_status(&store, &rtop), new_events }))
         }));
@@ -684,7 +684,7 @@ fn run() -> Result<()> {
             };
             let one = |store: &storage::Store, wt: &str, top: &std::path::Path| -> wai::Result<graph::Graph> {
                 let cmp = provenance::inspect(store, wt, top)?;
-                let events = store.events_detailed(wt)?;
+                let events = store.events_compact(wt)?;
                 graph::explore(&events, &cmp, top, root.clone(), depth)
             };
             if let Some(g) = group {
@@ -804,7 +804,7 @@ fn run() -> Result<()> {
         }
         Cmd::Sessions => {
             let (store, wt, _) = open_scope(&cwd)?;
-            print!("{}", render::sessions(&store.events_detailed(&wt)?));
+            print!("{}", render::sessions(&store.events_for_sessions(&wt)?));
         }
         Cmd::Import { provider, file } => run_import(provider.as_deref(), file.as_deref())?,
         Cmd::Init { yes } => run_init(&cwd, yes)?,

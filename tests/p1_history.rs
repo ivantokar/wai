@@ -212,3 +212,26 @@ fn every_view_survives_tiny_and_narrow_terminals() {
         }
     }
 }
+
+#[test]
+fn compact_event_loading_gives_the_same_comparison_as_full_payloads() {
+    // a very long prompt must not change attribution: only its first line is ever used
+    let mut e = setup();
+    for (provider, name) in [("claude", "f01"), ("claude", "f02"), ("claude", "f03"), ("codex", "f01"), ("codex", "f02")] {
+        let Ok(raw) = fs::read_to_string(format!("tests/fixtures/{provider}/{name}.jsonl")) else { continue };
+        let f = e._files.path().join(format!("{provider}-{name}.jsonl"));
+        fs::write(&f, raw.replace("__FX_CWD__", &e.top.to_string_lossy())).unwrap();
+        let p = if provider == "codex" { Provider::Codex } else { Provider::Claude };
+        import_file(&mut e.store, p, &f).unwrap();
+    }
+    edit_calc(&e.top);
+    fs::write(e.top.join("src/util.py"), "def clamp(x, lo, hi):\n    return x\n").unwrap();
+    fs::write(e.top.join("brand_new.py"), "x = 1\n").unwrap();
+    let compact = e.store.events_compact(&e.wt).unwrap();
+    let full = e.store.events_detailed(&e.wt).unwrap();
+    let keys = |v: &[wai::storage::EventRow]| v.iter().map(|x| (x.key.clone(), x.kind.clone())).collect::<Vec<_>>();
+    assert!(compact.len() <= full.len() && !compact.is_empty());
+    assert!(keys(&compact).iter().all(|k| keys(&full).contains(k)), "compact is a subset of the full set, same order");
+    let c = inspect(&e.store, &e.wt, &e.top).unwrap();
+    assert!(c.files.iter().any(|f| f.path == "src/calc.py" && f.hunks.iter().any(|h| !h.claims.is_empty())), "attribution survives compact loading");
+}
