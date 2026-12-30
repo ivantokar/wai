@@ -2,7 +2,7 @@
 
 Wai is pre-release. Versions below 0.1.0 may change behaviour between releases.
 
-## Unreleased (heading to 0.1.0)
+## 0.1.0 (prepared, not yet released)
 
 ### Added
 - Bare `wai` opens the interactive view; first run in a checkout starts a guided setup (`wai init` runs the same). `wai tui` no longer exists.
@@ -14,7 +14,9 @@ Wai is pre-release. Versions below 0.1.0 may change behaviour between releases.
 ### Changed
 - Committed changes use `historical_candidate` instead of `current_attribution`, drop evidence reported after the commit, and say whether the event time was known.
 - The release workflow has a gate (RustSec audit and tests) that must pass before anything is built.
-- Inspection and graphs load a compact event set; the session overview loads keys only.
+- Inspection and graphs load a compact event set limited to evidence newer than the changed files' last commit (peak 674 to 269 MB on a 396k-event set, depending on baseline age); the session overview loads keys only.
+- A call replayed by a forked session is no longer counted as corroboration (`same_call_replayed_in_another_session`).
+- The design language and the Swift Prompt evaluation are in `docs/design-language.md` (Prompt not integrated: macOS-only Swift).
 
 ### Fixed
 - `clear` and `remove` now leave no recoverable evidence text in the data files (previously old search-index segments kept it).
