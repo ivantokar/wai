@@ -98,7 +98,15 @@ The audit (#28) asked to bound memory in provenance and graph queries. Two appro
 
 **Third approach (shipped): a time window.** An uncommitted change cannot be explained by an action older than the commit its file was last changed in, so `changes` and the graph load only events after the oldest baseline commit of the changed files (minus one day of clock margin); a commit's own inspection loads only events from before the commit's parent baseline to the commit time. New files, untracked files and more than 64 paths load everything. Prompts of sessions that have an event in the window are kept so task context survives. A test proves that older evidence no longer explains a change. In the benchmark the baseline sits mid-history, so about half the events are loaded.
 
-Measured (peak 978 MB, 3.0 s for `wai changes`, one run): **this figure is not a clean measurement of the change.** The benchmark process also performs the explicit full loads for the "load events" and "session overview" rows, so the peak is dominated by those, not by `changes`. I did not separately measure the peak of `changes` alone, so I cannot claim the reduction. Time for `changes` was not better (3.0 s, 2.2 s on the second pass, versus 1.3 s) because the baseline lookup runs one `git log` per changed file. Do not read this as a memory win until `changes` is measured in its own process.
+Measured in its own process (`NFR_CHANGES_ONLY=1`, 396k events, 50 changed files, one run each; the baseline commit date of the changed files varies):
+
+| baseline commit of the changed files | events loaded | `changes` time | peak memory |
+| --- | --- | --- | --- |
+| older than all evidence (no effective window) | all | 2.3 s | 674 MB |
+| mid-history (about half the events are older) | about half | 2.1 to 4.6 s (noisy) | 420 MB |
+| recent (last quarter of the history) | about a quarter | 2.1 s | 269 MB |
+
+So peak memory follows how much evidence is *newer than the changed files' last commit*, not the size of the retained history. The 1,123 MB figure of the audit also included the benchmark's own full loads of every event for the session overview, so the real `changes` peak without a window is 674 MB, and the earlier "1,173 MB" rows of this section are the whole query phase, not `changes`. Limits that remain: a change in a file whose last commit is old, a new file, or more than 64 files still loads everything (674 MB at 396k events); the graph and the Sessions view still hold all events in the process. Time is not worse than without the window (the extra `git log` per file is cheap here).
 
 What did improve in the same change: the Sessions view loads event keys only for events it does not display (0.76 s at 396k events), and `clear` / `remove` now scrub the database (see the privacy page).
 
@@ -107,6 +115,6 @@ What did improve in the same change: the Sessions view loads event keys only for
 - **Ingest** is about 4,000 to 5,000 records/s (about 2 MB/s) in one thread, and peak memory stays low (53 MB at 100k records, 141 MB at 300k). The database is about 1.3 to 1.5 KB per input record, with the search index adding roughly another 0.55 KB per event.
 - **Hook latency**: `wai capture` as a real process measured p50 about 3 ms and p95 about 7 ms, including with 8 concurrent producers; no call failed or returned a non-neutral answer; maximum observed 30 to 120 ms under contention. Inbox rows drain at about 7,000 records/s.
 - **Search** is interactive up to about 100k events (tens of milliseconds, a common term costs more because every match is ranked). At about 400k events a common-term query takes about a quarter second.
-- **Known limit: `changes` and the graph load every retained event of the checkout into memory.** At 396k events that is about 1.1 GB peak and 1.2 s for `wai changes`. This is fine for typical histories (peak 85 MB at 26k events, 383 MB at 132k) but will not scale to very large ones. A time-window bound was added in v0.1.0 preparation; its memory effect is not yet separately measured, see the section above.
+- **Known limit: `changes` and the graph load every retained event of the checkout into memory.** At 396k events that is about 1.1 GB peak and 1.2 s for `wai changes`. This is fine for typical histories (peak 85 MB at 26k events, 383 MB at 132k) but will not scale to very large ones. A time-window bound was added in v0.1.0 preparation (674 to 269 MB depending on baseline age); see the section above.
 - **Oversize**: one 7 MiB record among 4,000 small ones imports in about half a second at 55 MB peak memory; its prompt is stored bounded (64 KiB). The limit for a rejected record is 8 MiB; the 4 MiB in issue #5 was a candidate value and was not adopted.
 - Not measured: Linux, a slow or network disk, a cold cache, very long single sessions, and memory of the TUI.

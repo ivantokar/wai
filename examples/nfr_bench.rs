@@ -160,6 +160,12 @@ fn main() {
             for i in 0..50 {
                 fs::write(top.join(format!("src/f{i}.rs")), "fn a() {}\n\nfn renamed_helper() {}\n").unwrap();
             }
+            if std::env::var_os("NFR_CHANGES_ONLY").is_some() {
+                // only `wai changes` (what the UI does on start), so the process peak is its own
+                let (c, t) = timed(|| inspect(&s, &wt, &top).unwrap());
+                row("changes only: 50 changed files", format!("{t:.2} s ({} files)", c.files.len()));
+                return;
+            }
             let full = std::env::var_os("NFR_FULL").is_some(); // reference: load every event, every field
             let (events, ev) = timed(|| if full { s.events_detailed(&wt).unwrap() } else { s.events_compact(&wt, None, None).unwrap() });
             row(if full { "load all events, full payloads (reference)" } else { "load events for inspection (compact)" }, format!("{ev:.2} s ({} events)", events.len()));
