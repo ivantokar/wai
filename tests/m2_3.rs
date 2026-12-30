@@ -77,9 +77,10 @@ fn hook_and_transcript_observations_of_one_action_are_corroboration_not_two_edit
     let post: Value = serde_json::from_slice(&hook_lines(&e.top)[2]).unwrap();
     let hook_id = post["tool_use_id"].as_str().unwrap().to_string();
     let cwd = e.top.to_string_lossy().to_string();
-    let user = json!({"type":"user","cwd":cwd,"uuid":"u1","sessionId":"s","message":{"role":"user","content":"Use the Edit tool to change it."}});
-    let asst = json!({"type":"assistant","cwd":cwd,"uuid":"a1","sessionId":"s","message":{"role":"assistant","content":[{"type":"tool_use","id":hook_id,"name":"Edit","input":{"file_path":post["tool_input"]["file_path"]}}]}});
-    let res = json!({"type":"user","cwd":cwd,"uuid":"u2","sessionId":"s","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":hook_id,"content":"ok"}]},
+    let sid = post["session_id"].as_str().unwrap().to_string(); // a hook and its transcript share one session id
+    let user = json!({"type":"user","cwd":cwd,"uuid":"u1","sessionId":sid,"message":{"role":"user","content":"Use the Edit tool to change it."}});
+    let asst = json!({"type":"assistant","cwd":cwd,"uuid":"a1","sessionId":sid,"message":{"role":"assistant","content":[{"type":"tool_use","id":hook_id,"name":"Edit","input":{"file_path":post["tool_input"]["file_path"]}}]}});
+    let res = json!({"type":"user","cwd":cwd,"uuid":"u2","sessionId":sid,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":hook_id,"content":"ok"}]},
         "toolUseResult": {"filePath": post["tool_response"]["filePath"], "structuredPatch": post["tool_response"]["structuredPatch"], "originalFile":"x","userModified":false}});
     let tr = format!("{user}\n{asst}\n{res}\n");
     let f = e.data.path().join("t.jsonl");

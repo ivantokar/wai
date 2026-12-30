@@ -189,6 +189,8 @@ struct Reported {
     blocks: Vec<Block>,
     whole_file_added: Option<Vec<String>>,
     session_stream: String,
+    /// the provider's own session id (hook and transcript observations of one session share it)
+    native_session: String,
     ordinal: u64,
     /// true when built from a successful edit *request* that has no reported effect (CP-07)
     intent: bool,
@@ -216,7 +218,7 @@ fn collect_reported(events: &[EventRow]) -> Vec<Reported> {
     for e in events.iter().filter(|e| e.kind == "file.edit.completed") {
         let reference = Reference { event_key: e.key.clone(), kind: e.kind.clone(), provider: provider_of(e), native_id: native_id(e) };
         let mk = |path: String, blocks: Vec<Block>, whole: Option<Vec<String>>| Reported {
-            reference: reference.clone(), path, blocks, whole_file_added: whole, session_stream: e.stream_id.clone(), ordinal: e.ordinal, intent: false,
+            reference: reference.clone(), path, blocks, whole_file_added: whole, session_stream: e.stream_id.clone(), native_session: e.payload["native_session_id"].as_str().unwrap_or("").to_string(), ordinal: e.ordinal, intent: false,
         };
         if let Some(arr) = e.payload["changes"].as_array() {
             // Codex FileChange
@@ -286,6 +288,7 @@ fn collect_intents(events: &[EventRow]) -> Vec<Reported> {
             blocks: vec![Block { old_pos: 0, removed: o, added: n }],
             whole_file_added: None,
             session_stream: e.stream_id.clone(),
+            native_session: e.payload["native_session_id"].as_str().unwrap_or("").to_string(),
             ordinal: e.ordinal,
             intent: true,
         });
@@ -438,7 +441,10 @@ fn classify_file(top: &Path, path: &str, side: Side, blocks: &[Block], reported:
                 reasons.push("multiple_compatible_contributions");
             }
             if resolved.len() > actions.len() {
-                reasons.push("corroborated_by_multiple_observations");
+                // one call seen in several sessions is a fork or resume replaying its parent's history,
+                // not independent corroboration
+                let sessions: std::collections::BTreeSet<&str> = resolved.iter().map(|(r, _)| r.native_session.as_str()).filter(|n| !n.is_empty()).collect();
+                reasons.push(if actions.len() == 1 && sessions.len() > 1 { "same_call_replayed_in_another_session" } else { "corroborated_by_multiple_observations" });
             }
             let evidence: Vec<Reference> = resolved.iter().map(|(r, _)| r.reference.clone()).collect();
             claims.push(Claim { claim: "content_match", status: "observed", rule: "exact-lines", reasons: reasons.clone(), evidence: evidence.clone(), prompt: None });
