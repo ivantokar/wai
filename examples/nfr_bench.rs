@@ -175,7 +175,7 @@ fn main() {
             row("graph depth 2 from one hunk", format!("{t:.3} s: {} nodes, {} edges, truncated {}", g.nodes.len(), g.edges.len(), g.truncated.len()));
             let (g, t) = timed(|| explore(&events, &c, &top, Root::File { path: "src/f1.rs".into() }, 4).unwrap());
             row("graph depth 4 from one file", format!("{t:.3} s: {} nodes, {} edges, truncated {}", g.nodes.len(), g.edges.len(), g.truncated.len()));
-            let (turns, t) = timed(|| s.events_for_sessions(&wt).unwrap());
+            let (turns, t) = timed(|| s.events_for_sessions(&wt, Some(200)).unwrap());
             row("session overview load", format!("{t:.2} s ({} events)", turns.len()));
         }
         "hook" => {

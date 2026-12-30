@@ -592,16 +592,23 @@ impl Store {
 
     /// Events for the session overview: display events in full, every other event as its key only
     /// (enough to locate a change's evidence in its session). Far lighter than [`Store::events_detailed`].
-    pub fn events_for_sessions(&self, worktree_id: &str) -> Result<Vec<EventRow>> {
+    pub fn events_for_sessions(&self, worktree_id: &str, recent: Option<usize>) -> Result<Vec<EventRow>> {
+        // `recent` keeps only the sessions (streams) with the latest activity, so the terminal view does not
+        // hold the whole history; the CLI listing passes None and shows everything.
+        let limit: i64 = recent.map(|n| n as i64).unwrap_or(-1);
         let mut st = self.conn.prepare(
             "SELECT e.key, e.kind, r.stream_id, r.ordinal,
                     CASE WHEN e.kind IN ('message.user','message.agent','file.edit.requested','file.edit.completed','command.completed')
                            OR (e.kind='tool.completed' AND COALESCE(json_extract(e.payload,'$.outcome'),'') IN ('denied','failed'))
                          THEN e.payload ELSE 'null' END
              FROM events e JOIN source_records r ON r.key=e.record_key
-             WHERE r.worktree_id=?1 ORDER BY r.stream_id, r.ordinal, e.rowid",
+             WHERE r.worktree_id=?1
+               AND r.stream_id IN (SELECT r2.stream_id FROM events e2 JOIN source_records r2 ON r2.key=e2.record_key
+                                   WHERE r2.worktree_id=?1 GROUP BY r2.stream_id
+                                   ORDER BY MAX(COALESCE(e2.occurred_at,'')) DESC, MAX(e2.rowid) DESC LIMIT ?2)
+             ORDER BY r.stream_id, r.ordinal, e.rowid",
         )?;
-        let rows = st.query_map([worktree_id], |r| {
+        let rows = st.query_map(params![worktree_id, limit], |r| {
             let payload: String = r.get(4)?;
             Ok(EventRow { key: r.get(0)?, kind: r.get(1)?, stream_id: r.get(2)?, ordinal: r.get::<_, i64>(3)? as u64, payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null) })
         })?;

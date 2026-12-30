@@ -2,7 +2,12 @@
 
 Wai is pre-release. Versions below 0.1.0 may change behaviour between releases.
 
-## 0.1.0 (prepared, not yet released)
+## Unreleased
+
+### Changed
+- The terminal Sessions view keeps the 200 most recently active sessions in memory (`wai sessions` still lists all). The synthetic benchmark has fewer than 200 sessions, so no gain shows there; a test covers the selection.
+
+## 0.1.0
 
 ### Added
 - Bare `wai` opens the interactive view; first run in a checkout starts a guided setup (`wai init` runs the same). `wai tui` no longer exists.

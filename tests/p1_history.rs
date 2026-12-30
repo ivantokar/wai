@@ -268,3 +268,23 @@ fn edit_calc_again(top: &Path) {
     let s = fs::read_to_string(&p).unwrap();
     fs::write(&p, s.replacen("def sub(a, b):", "def sub(a: int, b: int) -> int:", 1)).unwrap();
 }
+
+#[test]
+fn the_terminal_view_keeps_only_the_most_recent_sessions_but_the_listing_shows_all() {
+    let mut e = setup();
+    for (n, sid) in ["s-old", "s-mid", "s-new"].iter().enumerate() {
+        let cwd = e.top.to_string_lossy().to_string();
+        let at = format!("2026-12-{:02}T10:00:00Z", 10 + n);
+        let l = serde_json::json!({"type":"user","cwd":cwd,"sessionId":sid,"uuid":format!("u{n}"),"timestamp":at,"message":{"role":"user","content":format!("prompt {sid}")}});
+        let f = e._files.path().join(format!("{sid}.jsonl"));
+        fs::write(&f, format!("{l}\n")).unwrap();
+        import_file(&mut e.store, Provider::Claude, &f).unwrap();
+    }
+    let all = e.store.events_for_sessions(&e.wt, None).unwrap();
+    let recent = e.store.events_for_sessions(&e.wt, Some(3)).unwrap();
+    let streams = |v: &Vec<wai::storage::EventRow>| v.iter().map(|x| x.stream_id.clone()).collect::<std::collections::BTreeSet<_>>().len();
+    assert_eq!(streams(&all), 4, "the fixture session plus three");
+    assert_eq!(streams(&recent), 3);
+    let text = format!("{:?}", recent.iter().map(|x| x.payload.clone()).collect::<Vec<_>>());
+    assert!(text.contains("prompt s-new") && text.contains("prompt s-mid") && !text.contains("prompt s-old"), "the newest sessions are kept");
+}
