@@ -535,6 +535,16 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Provider-reported time of each event as Unix seconds; None when the provider gave no usable time
+    /// (for example events captured by a hook). SQLite parses ISO-8601 including offsets.
+    pub fn event_epochs(&self, worktree_id: &str) -> Result<std::collections::HashMap<String, Option<i64>>> {
+        let mut st = self.conn.prepare(
+            "SELECT e.key, CAST(strftime('%s', e.occurred_at) AS INTEGER) FROM events e JOIN source_records r ON r.key=e.record_key WHERE r.worktree_id=?1",
+        )?;
+        let rows = st.query_map([worktree_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Event kinds in storage order, for tests and `wai events`.
     pub fn event_rows(&self, worktree_id: Option<&str>) -> Result<Vec<(String, String, String)>> {
         let mut st = self.conn.prepare(

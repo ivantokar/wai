@@ -75,7 +75,7 @@ fn app_with_grapher() -> (App, Roots) {
     let roots: Roots = Rc::default();
     let log = roots.clone();
     let mut app = App::new(cmp());
-    app.set_grapher(Box::new(move |r| {
+    app.set_grapher(Box::new(move |_, r| {
         log.borrow_mut().push(r.clone());
         match &r {
             Root::Hunk { path, index } => Ok(fake_graph(&format!("hunk:{path}#{index}"), "calc hunk")),
@@ -169,13 +169,13 @@ fn failures_missing_grapher_and_empty_selection_give_a_notice_not_a_crash() {
     app.handle(Key::Char('g'));
     assert_eq!(app.mode(), Mode::Changes);
     assert!(screen(&mut app).contains("graph is not available here"));
-    app.set_grapher(Box::new(|_| Err("boom".into())));
+    app.set_grapher(Box::new(|_, _| Err("boom".into())));
     app.handle(Key::Char('g'));
     assert!(screen(&mut app).contains("graph failed: boom"));
     app.handle(Key::Down); // the notice is cleared by the next key
     assert!(!screen(&mut app).contains("graph failed"));
     let mut empty = App::new(Comparison { id: "0".repeat(64), attempts: vec![], files: vec![] });
-    empty.set_grapher(Box::new(|_| Err("never called".into())));
+    empty.set_grapher(Box::new(|_, _| Err("never called".into())));
     empty.handle(Key::Char('g'));
     assert!(screen(&mut empty).contains("nothing selected to explore"));
 }

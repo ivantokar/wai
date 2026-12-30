@@ -557,21 +557,58 @@ pub fn inspect(store: &Store, worktree_id: &str, top: &Path) -> Result<Compariso
 }
 
 /// Contextual diff of one existing commit (against its first parent; the root commit against nothing),
-/// classified with the same evidence rules as the working tree. Read-only; `rev` must be a hex object id.
+/// classified with the same exact-content rules as the working tree, then restricted by time. Read-only;
+/// `rev` must be a hex object id.
+///
+/// Wai keeps no file-state snapshots, so it cannot prove which recorded action produced a committed
+/// line. What it can do is rule things out: evidence reported *after* the commit was created cannot
+/// explain it and is dropped. What remains is reported as a `historical_candidate` (never as the
+/// working tree's `current_attribution`), qualified by whether the event time was known. Equal patch
+/// text plus an earlier timestamp is compatibility, not proof of causality.
 pub fn inspect_commit(store: &Store, worktree_id: &str, top: &Path, rev: &str) -> Result<Comparison> {
     if rev.len() < 7 || rev.len() > 64 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(crate::Error::Invalid("not a commit id".into()));
     }
     let events = store.events_detailed(worktree_id)?;
+    let epochs = store.event_epochs(worktree_id)?;
+    let committed_at: Option<i64> = String::from_utf8_lossy(&git::run(top, &["show", "-s", "--format=%ct", rev])?).trim().parse().ok();
     let reported = collect_reported(&events);
     let out = git::run(top, &["show", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0", "--format=", "-m", "--first-parent", rev])?;
     let mut h = Sha256::new();
     h.update(rev.as_bytes());
     h.update(&out);
-    let files = parse_unified(&String::from_utf8_lossy(&out))
+    let mut files: Vec<FileReport> = parse_unified(&String::from_utf8_lossy(&out))
         .into_iter()
         .map(|(path, blocks, unsupported)| classify_file(top, &path, Side::Committed, &blocks, &reported, &events, unsupported))
         .collect();
+    for f in &mut files {
+        for hunk in &mut f.hunks {
+            hunk.claims = std::mem::take(&mut hunk.claims).into_iter().filter_map(|c| restrict_to_commit_time(c, &epochs, committed_at)).collect();
+            hunk.unknown = hunk.claims.is_empty();
+        }
+        f.file_claims = std::mem::take(&mut f.file_claims).into_iter().filter_map(|c| restrict_to_commit_time(c, &epochs, committed_at)).collect();
+    }
     let id: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
     Ok(Comparison { id, files, attempts: Vec::new() })
+}
+
+/// Keep only evidence that could precede the commit. Returns None when nothing compatible is left.
+fn restrict_to_commit_time(mut c: Claim, epochs: &std::collections::HashMap<String, Option<i64>>, committed_at: Option<i64>) -> Option<Claim> {
+    let mut unknown_time = false;
+    c.evidence.retain(|r| match (epochs.get(&r.event_key).copied().flatten(), committed_at) {
+        (Some(t), Some(ct)) => t <= ct,
+        _ => {
+            unknown_time = true;
+            true
+        }
+    });
+    if c.evidence.is_empty() {
+        return None;
+    }
+    c.reasons.push(if unknown_time { "evidence_time_unknown" } else { "evidence_not_later_than_commit" });
+    if c.claim == "current_attribution" {
+        c.claim = "historical_candidate";
+        c.reasons.push("commit_time_alone_is_not_causal_proof");
+    }
+    Some(c)
 }

@@ -220,12 +220,11 @@ fn project_of(store: &mut storage::Store, cwd: &std::path::Path) -> Result<Strin
         .map_err(|_| wai::Error::Invalid(format!("{} is not registered; run `wai register --yes`", loc.toplevel.display())))
 }
 
-/// Graph closure for the TUI: recomputes the comparison and events each time so the view is never stale.
+/// Graph closure for the TUI: explores the comparison on screen (working tree or a commit) with fresh events.
 fn tui_grapher(store: storage::Store, wt: String, top: PathBuf) -> wai::tui::Grapher {
-    Box::new(move |root| {
-        let cmp = provenance::inspect(&store, &wt, &top).map_err(|e| e.to_string())?;
+    Box::new(move |cmp, root| {
         let events = store.events_detailed(&wt).map_err(|e| e.to_string())?;
-        graph::explore(&events, &cmp, &top, root, 2).map_err(|e| e.to_string())
+        graph::explore(&events, cmp, &top, root, 2).map_err(|e| e.to_string())
     })
 }
 
@@ -245,6 +244,14 @@ fn run_tui(mut app: wai::tui::App) -> Result<()> {
     let res = loop {
         if let Err(e) = term.draw(|f| app.draw(f)) {
             break Err(wai::Error::Io(e));
+        }
+        match event::poll(std::time::Duration::from_secs(5)) {
+            Ok(false) => {
+                app.tick();
+                continue;
+            }
+            Err(e) => break Err(wai::Error::Io(e)),
+            Ok(true) => {}
         }
         match event::read() {
             Ok(Event::Key(k)) if k.kind == event::KeyEventKind::Press => {
@@ -276,49 +283,99 @@ fn run_tui(mut app: wai::tui::App) -> Result<()> {
 }
 
 
+struct ImportTotals {
+    drained: usize,
+    files: u64,
+    records: u64,
+    events: usize,
+    unscoped: u64,
+    diagnostics: Vec<String>,
+}
+
+/// Drain captured hook records, then import agent history incrementally. Authorization (registration,
+/// pause, history on/off) is enforced by the store. Silent: callers decide what to print.
+fn import_all(provider: Option<&str>, file: Option<&std::path::Path>) -> Result<ImportTotals> {
+    let mut store = storage::Store::open(&storage::data_root()?)?;
+    let mut t = ImportTotals { drained: wai::capture::drain(&mut store, 10_000)?, files: 0, records: 0, events: 0, unscoped: 0, diagnostics: Vec::new() };
+    let providers: Vec<Provider> = match provider {
+        None => vec![Provider::Codex, Provider::Claude],
+        Some("codex") => vec![Provider::Codex],
+        Some("claude") => vec![Provider::Claude],
+        Some(o) => return Err(wai::Error::Invalid(format!("unknown provider {o}"))),
+    };
+    for p in providers {
+        let paths = match file {
+            Some(f) => vec![f.to_path_buf()],
+            None => ingest::discover(p),
+        };
+        for path in paths {
+            let r = ingest::import_file(&mut store, p, &path)?;
+            t.files += 1;
+            t.records += r.records_new;
+            t.events += r.events_new;
+            t.unscoped += r.stalled_unauthorized_at.is_some() as u64;
+            for d in r.diagnostics.iter().filter(|d| d.kind != "unauthorized_scope") {
+                t.diagnostics.push(format!("{}:{}: {} {}", path.display(), d.ordinal, d.kind, d.detail));
+            }
+        }
+    }
+    Ok(t)
+}
+
 fn run_import(provider: Option<&str>, file: Option<&std::path::Path>) -> Result<()> {
-            let mut store = storage::Store::open(&storage::data_root()?)?;
-            let drained = wai::capture::drain(&mut store, 10_000)?;
-            if drained > 0 {
-                println!("drained {drained} captured hook record(s)");
-            }
-            let providers: Vec<Provider> = match provider {
-                None => vec![Provider::Codex, Provider::Claude],
-                Some("codex") => vec![Provider::Codex],
-                Some("claude") => vec![Provider::Claude],
-                Some(o) => return Err(wai::Error::Invalid(format!("unknown provider {o}"))),
-            };
-            let (mut files, mut records, mut events, mut unscoped) = (0u64, 0u64, 0usize, 0u64);
-            for p in providers {
-                let paths = match file {
-                    Some(f) => vec![f.to_path_buf()],
-                    None => ingest::discover(p),
-                };
-                for path in paths {
-                    let r = ingest::import_file(&mut store, p, &path)?;
-                    files += 1;
-                    records += r.records_new;
-                    events += r.events_new;
-                    unscoped += r.stalled_unauthorized_at.is_some() as u64;
-                    for d in r.diagnostics.iter().filter(|d| d.kind != "unauthorized_scope") {
-                        eprintln!("{}:{}: {} {}", path.display(), d.ordinal, d.kind, d.detail);
-                    }
-                }
-            }
-            println!("files {files}, new records {records}, new events {events}, outside registered checkouts (metadata only) {unscoped}");
+    let t = import_all(provider, file)?;
+    if t.drained > 0 {
+        println!("drained {} captured hook record(s)", t.drained);
+    }
+    for d in &t.diagnostics {
+        eprintln!("{d}");
+    }
+    println!("files {}, new records {}, new events {}, outside registered checkouts (metadata only) {}", t.files, t.records, t.events, t.unscoped);
     Ok(())
 }
 
+/// One line about what is being collected for this checkout, for the TUI.
+fn collection_status(store: &storage::Store, top: &std::path::Path) -> String {
+    let Ok(all) = store.scope_status() else { return String::new() };
+    let Some(sc) = all.iter().find(|sc| sc.toplevel == top) else { return String::new() };
+    if sc.paused {
+        return format!("collection paused · {} events ", sc.events);
+    }
+    format!("history {} · live {} · {} events{} ", if sc.history { "on" } else { "off" }, if sc.live { "on" } else { "off" }, sc.events, if sc.pending > 0 { format!(" · {} pending", sc.pending) } else { String::new() })
+}
+
 fn open_ui(cwd: &std::path::Path) -> Result<()> {
+    // Bring in what agents did since the last run before looking (authorized scopes only).
+    let fresh = import_all(None, None).map(|t| t.events + t.drained).unwrap_or(0);
     let (store, wt, top) = open_scope(cwd)?;
     let cmp = provenance::inspect(&store, &wt, &top)?;
     let mut app = wai::tui::App::new(cmp);
+    app.set_status(collection_status(&store, &top));
     app.set_grapher(tui_grapher(storage::Store::open(&storage::data_root()?)?, wt.clone(), top.clone()));
-    let commits = git::log(&top, 200)?;
-    let (cstore, cwt, ctop) = (storage::Store::open(&storage::data_root()?)?, wt.clone(), top.clone());
-    app.set_commits(commits, Box::new(move |sha| provenance::inspect_commit(&cstore, &cwt, &ctop, sha).map_err(|e| e.to_string())));
+    app.set_commits(git::log(&top, 200)?, {
+        let (cstore, cwt, ctop) = (storage::Store::open(&storage::data_root()?)?, wt.clone(), top.clone());
+        Box::new(move |sha| provenance::inspect_commit(&cstore, &cwt, &ctop, sha).map_err(|e| e.to_string()))
+    });
     app.set_turns(render::turns(&store.events_detailed(&wt)?));
+    {
+        let (rwt, rtop) = (wt.clone(), top.clone());
+        app.set_refresher(Box::new(move |force| {
+            let t = import_all(None, None).map_err(|e| e.to_string())?;
+            let new_events = t.events + t.drained;
+            if new_events == 0 && !force {
+                return Ok(None);
+            }
+            let store = storage::Store::open(&storage::data_root().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let cmp = provenance::inspect(&store, &rwt, &rtop).map_err(|e| e.to_string())?;
+            let turns = render::turns(&store.events_detailed(&rwt).map_err(|e| e.to_string())?);
+            let commits = git::log(&rtop, 200).map_err(|e| e.to_string())?;
+            Ok(Some(wai::tui::Refreshed { cmp, commits, turns, status: collection_status(&store, &rtop), new_events }))
+        }));
+    }
     app.set_searcher(tui_searcher(store, wt));
+    if fresh > 0 {
+        app.notify(format!("{fresh} new event(s) collected"));
+    }
     run_tui(app)
 }
 

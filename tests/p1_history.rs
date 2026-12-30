@@ -13,8 +13,15 @@ fn g(top: &Path, args: &[&str]) {
     assert!(Command::new("git").current_dir(top).args(args).status().unwrap().success(), "{args:?}");
 }
 
-#[test]
-fn a_committed_agent_edit_keeps_its_evidence_and_the_tabs_navigate_it() {
+struct Env {
+    _repo: tempfile::TempDir,
+    _files: tempfile::TempDir,
+    top: std::path::PathBuf,
+    store: Store,
+    wt: String,
+}
+
+fn setup() -> Env {
     let repo = tempfile::tempdir().unwrap();
     let top = fs::canonicalize(repo.path()).unwrap();
     g(&top, &["init", "-q", "-b", "main"]);
@@ -36,10 +43,52 @@ fn a_committed_agent_edit_keeps_its_evidence_and_the_tabs_navigate_it() {
     fs::write(&f, raw).unwrap();
     import_file(&mut store, Provider::Claude, &f).unwrap();
 
-    // the agent's edit, then a commit that contains it
+    Env { _repo: repo, _files: files, top, store, wt }
+}
+
+fn edit_calc(top: &Path) {
     let p = top.join("src/calc.py");
     let s = fs::read_to_string(&p).unwrap();
     fs::write(&p, s.replacen("def add(a, b):", "def add(a: int, b: int) -> int:", 1)).unwrap();
+}
+
+fn commit_at(top: &Path, date: &str, msg: &str) {
+    let ok = Command::new("git").current_dir(top).env("GIT_COMMITTER_DATE", date).env("GIT_AUTHOR_DATE", date).args(["commit", "-qam", msg]).status().unwrap().success();
+    assert!(ok);
+}
+
+#[test]
+fn evidence_reported_after_the_commit_cannot_explain_it() {
+    // the recorded session is from 2026-12-19; a commit made on 2026-12-01 predates it
+    let e = setup();
+    edit_calc(&e.top);
+    commit_at(&e.top, "2026-12-01T00:00:00Z", "annotate add (earlier)");
+    let sha = git::log(&e.top, 1).unwrap()[0].sha.clone();
+    let c = inspect_commit(&e.store, &e.wt, &e.top, &sha).unwrap();
+    let f = c.files.iter().find(|f| f.path == "src/calc.py").unwrap();
+    assert!(f.hunks[0].claims.is_empty() && f.hunks[0].unknown, "later evidence must not attribute an earlier commit: {:?}", f.hunks[0].claims);
+    assert!(f.file_claims.is_empty());
+}
+
+#[test]
+fn evidence_before_the_commit_is_only_a_qualified_historical_candidate() {
+    let e = setup();
+    edit_calc(&e.top);
+    commit_at(&e.top, "2026-12-25T00:00:00Z", "annotate add");
+    let sha = git::log(&e.top, 1).unwrap()[0].sha.clone();
+    let c = inspect_commit(&e.store, &e.wt, &e.top, &sha).unwrap();
+    let claims = &c.files.iter().find(|f| f.path == "src/calc.py").unwrap().hunks[0].claims;
+    assert!(claims.iter().all(|c| c.claim != "current_attribution"), "a commit never gets the working tree's claim");
+    let h = claims.iter().find(|c| c.claim == "historical_candidate").expect("qualified candidate");
+    assert_eq!((h.status, h.rule), ("inferred", "CP-03"));
+    assert!(h.reasons.contains(&"evidence_not_later_than_commit") && h.reasons.contains(&"commit_time_alone_is_not_causal_proof"), "{:?}", h.reasons);
+}
+
+#[test]
+fn a_committed_agent_edit_keeps_its_evidence_and_the_tabs_navigate_it() {
+    let Env { _repo, _files, top, store, wt } = setup();
+    // the agent's edit, then a commit that contains it
+    edit_calc(&top);
     g(&top, &["commit", "-qam", "annotate add"]);
     assert!(inspect(&store, &wt, &top).unwrap().files.is_empty(), "nothing left in the working tree");
 
@@ -49,7 +98,7 @@ fn a_committed_agent_edit_keeps_its_evidence_and_the_tabs_navigate_it() {
     let file = c.files.iter().find(|f| f.path == "src/calc.py").expect("committed file listed");
     assert_eq!(file.side, Side::Committed);
     let claims = &file.hunks[0].claims;
-    assert!(claims.iter().any(|c| c.claim == "current_attribution" && c.status == "inferred" && c.rule == "CP-03"), "{claims:?}");
+    assert!(claims.iter().any(|c| c.claim == "historical_candidate" && c.status == "inferred" && c.rule == "CP-03"), "{claims:?}");
     // the root commit has a diff too, with nothing explaining it
     let root = inspect_commit(&store, &wt, &top, &log[1].sha).unwrap();
     assert!(!root.files.is_empty() && root.files.iter().all(|f| f.hunks.iter().all(|h| h.unknown)));
@@ -71,8 +120,17 @@ fn a_committed_agent_edit_keeps_its_evidence_and_the_tabs_navigate_it() {
     assert_eq!(app.tab(), Tab::Commits);
     app.handle(Key::Enter);
     assert_eq!(app.cmp.files[0].side, Side::Committed, "commit changes are shown");
+    // the graph describes the commit on screen, never the working tree
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let seen2 = seen.clone();
+    app.set_grapher(Box::new(move |cmp, _root| {
+        seen2.borrow_mut().push(cmp.id.clone());
+        Err("probe".into())
+    }));
+    let commit_id = app.cmp.id.clone();
     app.handle(Key::Char('g'));
-    assert_eq!(app.cmp.files[0].side, Side::Committed, "graph is refused while viewing a commit");
+    assert_eq!(seen.borrow().as_slice(), std::slice::from_ref(&commit_id), "graph is built from the commit comparison");
+    assert_eq!(app.cmp.files[0].side, Side::Committed);
     assert!(!app.handle(Key::Esc), "Esc leaves the commit, it does not quit");
     assert!(app.cmp.files.is_empty(), "working tree view restored");
     app.handle(Key::Char('3'));
@@ -82,4 +140,37 @@ fn a_committed_agent_edit_keeps_its_evidence_and_the_tabs_navigate_it() {
     assert!(!app.handle(Key::Esc), "Esc returns to the Changes tab");
     assert_eq!(app.tab(), Tab::Changes);
     assert!(app.handle(Key::Char('q')));
+}
+
+#[test]
+fn refresh_brings_in_new_evidence_without_disturbing_an_open_commit_or_search() {
+    use wai::tui::Refreshed;
+    let e = setup();
+    edit_calc(&e.top);
+    let before = inspect(&e.store, &e.wt, &e.top).unwrap();
+    let mut app = App::new(before.clone());
+    let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<bool>::new()));
+    let seen = calls.clone();
+    let (top, wt) = (e.top.clone(), e.wt.clone());
+    let store = e.store;
+    let mut served = false;
+    app.set_refresher(Box::new(move |force| {
+        seen.borrow_mut().push(force);
+        if !force && served {
+            return Ok(None); // nothing new on the cheap periodic check
+        }
+        served = true;
+        Ok(Some(Refreshed { cmp: inspect(&store, &wt, &top).unwrap(), commits: vec![], turns: vec![("#1 prompt".into(), vec!["prompt: x".into()])], status: "history on · live off · 7 events".into(), new_events: 3 }))
+    }));
+    app.tick();
+    assert_eq!(calls.borrow().as_slice(), [false], "the periodic tick does the cheap check");
+    app.tick();
+    assert_eq!(calls.borrow().len(), 2);
+    app.handle(Key::Char('r'));
+    assert_eq!(calls.borrow().last(), Some(&true), "r forces a full refresh");
+    // while a search is open the tick must not touch anything
+    app.handle(Key::Search);
+    let n = calls.borrow().len();
+    app.tick();
+    assert_eq!(calls.borrow().len(), n, "no refresh during search");
 }

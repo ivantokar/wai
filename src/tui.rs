@@ -36,7 +36,23 @@ pub struct App {
     saved: Option<Parked>,
     /// heading of the changes list (changes of the working tree, or of one commit)
     title: String,
+    refresher: Option<Refresher>,
+    /// collection state shown at the right of the tab bar (live/history/paused, event count)
+    status: String,
 }
+
+/// Everything the views show, recomputed after new agent evidence arrived or on request.
+pub struct Refreshed {
+    pub cmp: Comparison,
+    pub commits: Vec<Commit>,
+    pub turns: Vec<(String, Vec<String>)>,
+    pub status: String,
+    pub new_events: usize,
+}
+
+/// `force == false`: cheap periodic check, returns Ok(None) when nothing new arrived.
+/// `force == true`: always recompute (the `r` key). Errors are shown as a notice.
+pub type Refresher = Box<dyn FnMut(bool) -> std::result::Result<Option<Refreshed>, String>>;
 
 type Rows = Vec<(usize, Option<usize>)>;
 type Parked = (Comparison, Rows, ListState);
@@ -53,7 +69,9 @@ pub enum Tab {
 pub type CommitLoader = Box<dyn FnMut(&str) -> std::result::Result<Comparison, String>>;
 
 /// Builds the graph for a root. Errors are shown as a notice, never panic.
-pub type Grapher = Box<dyn FnMut(Root) -> std::result::Result<Graph, String>>;
+/// It receives the comparison that is on screen (working tree or one commit), so the graph always
+/// describes exactly what the user is looking at.
+pub type Grapher = Box<dyn FnMut(&Comparison, Root) -> std::result::Result<Graph, String>>;
 
 struct GraphView {
     graph: Graph,
@@ -118,7 +136,7 @@ impl App {
         if !rows.is_empty() {
             state.select(Some(0));
         }
-        App { cmp, rows, state, show_help: false, mode: Mode::Changes, search: SearchState::default(), searcher: None, grapher: None, graphs: Vec::new(), notice: String::new(), graph_from: Mode::Changes, tab: Tab::Changes, commits: Vec::new(), commit_list: ListState::default(), commit_loader: None, turns: Vec::new(), turn_list: ListState::default(), saved: None, title: "Changes".into() }
+        App { cmp, rows, state, show_help: false, mode: Mode::Changes, search: SearchState::default(), searcher: None, grapher: None, graphs: Vec::new(), notice: String::new(), graph_from: Mode::Changes, tab: Tab::Changes, commits: Vec::new(), commit_list: ListState::default(), commit_loader: None, turns: Vec::new(), turn_list: ListState::default(), saved: None, title: "Changes".into(), refresher: None, status: String::new() }
     }
 
     pub fn set_searcher(&mut self, s: Searcher) {
@@ -138,6 +156,59 @@ impl App {
     pub fn set_turns(&mut self, turns: Vec<(String, Vec<String>)>) {
         self.turn_list.select(if turns.is_empty() { None } else { Some(turns.len() - 1) });
         self.turns = turns;
+    }
+
+    pub fn set_refresher(&mut self, r: Refresher) {
+        self.refresher = Some(r);
+    }
+
+    pub fn set_status(&mut self, s: String) {
+        self.status = s;
+    }
+
+    /// Periodic hook for the event loop: picks up new agent evidence without disturbing a search,
+    /// a graph or an open commit.
+    pub fn tick(&mut self) {
+        if self.mode == Mode::Changes && self.saved.is_none() {
+            self.refresh(false);
+        }
+    }
+
+    fn refresh(&mut self, force: bool) {
+        let Some(r) = self.refresher.as_mut() else { return };
+        match r(force) {
+            Ok(Some(x)) => {
+                let keep = self.state.selected().unwrap_or(0);
+                let (cmp_slot, rows_slot, state_slot) = match self.saved.as_mut() {
+                    Some((c, r, st)) => (c, r, st),
+                    None => (&mut self.cmp, &mut self.rows, &mut self.state),
+                };
+                *rows_slot = Self::rows_of(&x.cmp);
+                *cmp_slot = x.cmp;
+                let n = rows_slot.len();
+                state_slot.select(if n == 0 { None } else { Some(keep.min(n - 1)) });
+                if !self.commits.is_empty() || !x.commits.is_empty() {
+                    let sel = self.commit_list.selected().unwrap_or(0);
+                    self.commits = x.commits;
+                    self.commit_list.select(if self.commits.is_empty() { None } else { Some(sel.min(self.commits.len() - 1)) });
+                }
+                let at_end = self.turn_list.selected().is_none_or(|i| i + 1 >= self.turns.len());
+                self.turns = x.turns;
+                if at_end {
+                    self.turn_list.select(if self.turns.is_empty() { None } else { Some(self.turns.len() - 1) });
+                }
+                self.status = x.status;
+                if force || x.new_events > 0 {
+                    self.notice = if x.new_events > 0 { format!("{} new event(s) collected", x.new_events) } else { "up to date".into() };
+                }
+            }
+            Ok(None) => {}
+            Err(e) => self.notice = format!("refresh failed: {e}"),
+        }
+    }
+
+    pub fn notify(&mut self, msg: String) {
+        self.notice = msg;
     }
 
     pub fn tab(&self) -> Tab {
@@ -224,7 +295,7 @@ impl App {
             self.notice = "graph is not available here".into();
             return;
         };
-        match grapher(root) {
+        match grapher(&self.cmp, root) {
             Ok(g) => {
                 let rows = graph::rows(&g);
                 let mut list = ListState::default();
@@ -343,8 +414,8 @@ impl App {
             return self.handle_graph(k);
         }
         if k == Key::Graph || (k == Key::Char('g') && self.mode == Mode::Changes) {
-            if self.mode == Mode::Changes && (self.tab != Tab::Changes || self.saved.is_some()) {
-                self.notice = "the graph is available for current changes (Changes view)".into();
+            if self.mode == Mode::Changes && self.tab != Tab::Changes && self.saved.is_none() {
+                self.notice = "select a change first: open a commit with Enter, or use the Changes view".into();
             } else {
                 self.open_graph();
             }
@@ -379,6 +450,10 @@ impl App {
                 return false;
             }
             _ => {}
+        }
+        if k == Key::Char('r') {
+            self.refresh(true);
+            return false;
         }
         match (self.tab, self.saved.is_some()) {
             (Tab::Commits, false) => return self.handle_list(k, Tab::Commits),
@@ -593,6 +668,7 @@ impl App {
         }
         let rows3 = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).split(f.area());
         f.render_widget(Paragraph::new(self.tab_bar()), rows3[0]);
+        f.render_widget(Paragraph::new(Line::styled(safe(&self.status), Style::new().fg(Color::DarkGray))).alignment(ratatui::layout::Alignment::Right), rows3[0]);
         let outer = [rows3[1], rows3[2]];
         let cols = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(40), Constraint::Percentage(60)]).split(outer[0]);
         match (self.tab, self.saved.is_some()) {
@@ -600,7 +676,7 @@ impl App {
             (Tab::Sessions, _) => self.draw_sessions(f, &cols),
             _ => self.draw_changes(f, &cols),
         }
-        let footer = if self.show_help { "j/k or arrows: move   Tab or 1/2/3: switch view   Enter: open commit   Esc: back   g: evidence graph   Ctrl+F: search   q: quit   Attribution is inferred unless marked observed" } else { "j/k move  Tab views  Enter open  g graph  Ctrl+F search  ? help  q quit" };
+        let footer = if self.show_help { "j/k or arrows: move   Tab or 1/2/3: switch view   Enter: open commit   r: refresh   Esc: back   g: evidence graph (also inside a commit)   Ctrl+F: search   q: quit   Attribution is inferred unless marked observed" } else { "j/k move  Tab views  Enter open  r refresh  g graph  Ctrl+F search  ? help  q quit" };
         let footer = if self.notice.is_empty() { footer.to_string() } else { safe(&self.notice) };
         f.render_widget(Paragraph::new(footer), outer[1]);
     }
