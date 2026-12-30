@@ -89,7 +89,7 @@ fn a_committed_agent_edit_keeps_its_evidence_and_the_tabs_navigate_it() {
     let Env { _repo, _files, top, store, wt } = setup();
     // the agent's edit, then a commit that contains it
     edit_calc(&top);
-    g(&top, &["commit", "-qam", "annotate add"]);
+    commit_at(&top, "2026-12-25T00:00:00Z", "annotate add");
     assert!(inspect(&store, &wt, &top).unwrap().files.is_empty(), "nothing left in the working tree");
 
     let log = git::log(&top, 10).unwrap();
@@ -227,11 +227,44 @@ fn compact_event_loading_gives_the_same_comparison_as_full_payloads() {
     edit_calc(&e.top);
     fs::write(e.top.join("src/util.py"), "def clamp(x, lo, hi):\n    return x\n").unwrap();
     fs::write(e.top.join("brand_new.py"), "x = 1\n").unwrap();
-    let compact = e.store.events_compact(&e.wt).unwrap();
+    let compact = e.store.events_compact(&e.wt, None, None).unwrap();
     let full = e.store.events_detailed(&e.wt).unwrap();
     let keys = |v: &[wai::storage::EventRow]| v.iter().map(|x| (x.key.clone(), x.kind.clone())).collect::<Vec<_>>();
     assert!(compact.len() <= full.len() && !compact.is_empty());
     assert!(keys(&compact).iter().all(|k| keys(&full).contains(k)), "compact is a subset of the full set, same order");
     let c = inspect(&e.store, &e.wt, &e.top).unwrap();
     assert!(c.files.iter().any(|f| f.path == "src/calc.py" && f.hunks.iter().any(|h| !h.claims.is_empty())), "attribution survives compact loading");
+}
+
+#[test]
+fn only_events_after_the_files_baseline_commit_are_loaded_but_prompts_are_kept() {
+    let mut e = setup();
+    let raw = fs::read_to_string("tests/fixtures/claude/f01.jsonl").unwrap().replace("__FX_CWD__", &e.top.to_string_lossy());
+    let f = e._files.path().join("s.jsonl");
+    fs::write(&f, raw).unwrap();
+    import_file(&mut e.store, Provider::Claude, &f).unwrap();
+    let all = e.store.events_compact(&e.wt, None, None).unwrap();
+    // a window that starts after the whole fixture (2026-12-19) drops its edits but not the prompt of a session
+    // that still has an event inside the window
+    let t_20 = 1797724800; // 2026-12-20T00:00:00Z
+    assert!(e.store.events_compact(&e.wt, Some(t_20), None).unwrap().is_empty(), "nothing in the window, so no session is involved");
+    let t_mid = 1797706483; // a few seconds after the first prompt of f01
+    let mid = e.store.events_compact(&e.wt, Some(t_mid), None).unwrap();
+    assert!(mid.iter().any(|x| x.kind == "message.user"), "the prompt, written before the window starts, is kept for its session");
+    let early = e.store.events_compact(&e.wt, None, Some(1797706482)).unwrap();
+    assert!(!early.is_empty() && early.len() < all.len(), "an upper bound limits the load: {} of {}", early.len(), all.len());
+    // an uncommitted change is only compared with evidence after its baseline: a baseline newer than
+    // the recorded session (commit on 2026-12-25) leaves no candidate
+    g(&e.top, &["add", "-A"]);
+    edit_calc(&e.top);
+    commit_at(&e.top, "2026-12-25T00:00:00Z", "baseline after the session");
+    edit_calc_again(&e.top);
+    let c = inspect(&e.store, &e.wt, &e.top).unwrap();
+    assert!(c.files[0].hunks.iter().all(|h| h.claims.is_empty()), "evidence older than the baseline must not explain the change");
+}
+
+fn edit_calc_again(top: &Path) {
+    let p = top.join("src/calc.py");
+    let s = fs::read_to_string(&p).unwrap();
+    fs::write(&p, s.replacen("def sub(a, b):", "def sub(a: int, b: int) -> int:", 1)).unwrap();
 }

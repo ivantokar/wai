@@ -523,9 +523,45 @@ fn untracked_report(top: &Path, path: &str, reported: &[Reported], events: &[Eve
     rep
 }
 
+/// Safety margin around a time window, for clock differences between a provider and Git.
+pub const WINDOW_MARGIN_SECS: i64 = 86_400;
+
+/// Earliest time at which evidence can matter for these paths: an uncommitted change cannot be explained
+/// by an action that predates the commit its file was last changed in (that commit is the baseline the
+/// diff is taken against). `at` is the revision whose history to look at (`None` = HEAD). Returns None
+/// (no limit) when any path has no earlier commit, such as a new file, or there are too many paths.
+fn baseline_since(top: &Path, paths: &[String], at: Option<&str>) -> Option<i64> {
+    if paths.is_empty() || paths.len() > 64 {
+        return None;
+    }
+    let mut oldest = i64::MAX;
+    for p in paths {
+        let spec = format!(":(literal){p}");
+        let mut args = vec!["log", "-1", "--format=%ct"];
+        if let Some(rev) = at {
+            args.push(rev);
+        }
+        args.extend(["--", &spec]);
+        let out = git::run(top, &args).ok()?;
+        let t: i64 = String::from_utf8_lossy(&out).trim().parse().ok()?;
+        oldest = oldest.min(t);
+    }
+    Some(oldest - WINDOW_MARGIN_SECS)
+}
+
+/// [`baseline_since`] at HEAD, for callers that hold a comparison.
+pub fn baseline_since_paths(top: &Path, paths: &[String]) -> Option<i64> {
+    let mut p = paths.to_vec();
+    p.sort();
+    p.dedup();
+    baseline_since(top, &p, None)
+}
+
 /// Compute the contextual diff of a worktree and classify each change. Read-only.
 ///
-/// Loads the compact event set (see [`Store::events_compact`]).
+/// Loads the compact event set (see [`Store::events_compact`]), limited to events after the baseline
+/// of the changed files when every changed file has one, so memory follows recent activity, not the
+/// whole retained history.
 pub fn inspect(store: &Store, worktree_id: &str, top: &Path) -> Result<Comparison> {
     let mut h = Sha256::new();
     let head = git::run(top, &["rev-parse", "--verify", "-q", "HEAD"]).unwrap_or_default();
@@ -550,7 +586,9 @@ pub fn inspect(store: &Store, worktree_id: &str, top: &Path) -> Result<Compariso
     let mut paths: Vec<String> = diffs.iter().map(|d| d.1.clone()).chain(untracked_paths.iter().cloned()).collect();
     paths.sort();
     paths.dedup();
-    let events = store.events_compact(worktree_id)?;
+    let tracked: Vec<String> = diffs.iter().map(|d| d.1.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let since = if untracked_paths.is_empty() { baseline_since(top, &tracked, None) } else { None };
+    let events = store.events_compact(worktree_id, since, None)?;
     let reported = collect_reported(&events);
     let mut files = Vec::new();
     for (side, path, blocks, unsupported) in &diffs {
@@ -594,7 +632,8 @@ pub fn inspect_commit(store: &Store, worktree_id: &str, top: &Path, rev: &str) -
     let mut paths: Vec<String> = diffs.iter().map(|d| d.0.clone()).collect();
     paths.sort();
     paths.dedup();
-    let events = store.events_compact(worktree_id)?;
+    let since = baseline_since(top, &paths, Some(&format!("{rev}^")));
+    let events = store.events_compact(worktree_id, since, committed_at)?;
     let reported = collect_reported(&events);
     let mut files: Vec<FileReport> = diffs
         .into_iter()

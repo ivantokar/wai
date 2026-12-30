@@ -34,7 +34,10 @@ fn repo(parent: &Path, files: usize) -> PathBuf {
             fs::write(top.join(format!("src/f{i}.rs")), "fn a() {}\n\nfn old_name() {}\n").unwrap();
         }
         git_in(&top, &["add", "-A"]);
-        git_in(&top, &["commit", "-qm", "base"]);
+        // The baseline commit sits mid-way through the synthetic history (events are dated 2026-12-01..28):
+        // evidence older than a file's last commit cannot explain an uncommitted change and is not loaded.
+        let base = std::env::var("NFR_BASE_DATE").unwrap_or_else(|_| "2026-12-14T00:00:00Z".into());
+        assert!(Command::new("git").current_dir(&top).env("GIT_COMMITTER_DATE", &base).env("GIT_AUTHOR_DATE", &base).args(["commit", "-qm", "base"]).status().unwrap().success());
     }
     fs::canonicalize(top).unwrap()
 }
@@ -158,10 +161,10 @@ fn main() {
                 fs::write(top.join(format!("src/f{i}.rs")), "fn a() {}\n\nfn renamed_helper() {}\n").unwrap();
             }
             let full = std::env::var_os("NFR_FULL").is_some(); // reference: load every event, every field
-            let (events, ev) = timed(|| if full { s.events_detailed(&wt).unwrap() } else { s.events_compact(&wt).unwrap() });
+            let (events, ev) = timed(|| if full { s.events_detailed(&wt).unwrap() } else { s.events_compact(&wt, None, None).unwrap() });
             row(if full { "load all events, full payloads (reference)" } else { "load events for inspection (compact)" }, format!("{ev:.2} s ({} events)", events.len()));
             let (c, t) = timed(|| inspect(&s, &wt, &top).unwrap());
-            row("changes: 50 changed files, matched against all evidence", format!("{t:.2} s ({} files)", c.files.len()));
+            row("changes: 50 changed files (events after their baseline commit)", format!("{t:.2} s ({} files)", c.files.len()));
             let (g, t) = timed(|| explore(&events, &c, &top, Root::Hunk { path: "src/f1.rs".into(), index: 0 }, 2).unwrap());
             row("graph depth 2 from one hunk", format!("{t:.3} s: {} nodes, {} edges, truncated {}", g.nodes.len(), g.edges.len(), g.truncated.len()));
             let (g, t) = timed(|| explore(&events, &c, &top, Root::File { path: "src/f1.rs".into() }, 4).unwrap());

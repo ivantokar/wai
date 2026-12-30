@@ -220,10 +220,19 @@ fn project_of(store: &mut storage::Store, cwd: &std::path::Path) -> Result<Strin
         .map_err(|_| wai::Error::Invalid(format!("{} is not registered; run `wai register --yes`", loc.toplevel.display())))
 }
 
+/// Time window for graph events: only for a working-tree comparison of tracked files (a commit's graph
+/// needs that commit's own window, so it loads everything).
+fn graph_window(top: &std::path::Path, cmp: &provenance::Comparison) -> Option<i64> {
+    if cmp.files.iter().any(|f| matches!(f.side, provenance::Side::Committed | provenance::Side::Untracked)) {
+        return None;
+    }
+    provenance::baseline_since_paths(top, &cmp.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>())
+}
+
 /// Graph closure for the TUI: explores the comparison on screen (working tree or a commit) with fresh events.
 fn tui_grapher(store: storage::Store, wt: String, top: PathBuf) -> wai::tui::Grapher {
     Box::new(move |cmp, root| {
-        let events = store.events_compact(&wt).map_err(|e| e.to_string())?;
+        let events = store.events_compact(&wt, graph_window(top.as_path(), cmp), None).map_err(|e| e.to_string())?;
         graph::explore(&events, cmp, &top, root, 2).map_err(|e| e.to_string())
     })
 }
@@ -684,7 +693,7 @@ fn run() -> Result<()> {
             };
             let one = |store: &storage::Store, wt: &str, top: &std::path::Path| -> wai::Result<graph::Graph> {
                 let cmp = provenance::inspect(store, wt, top)?;
-                let events = store.events_compact(wt)?;
+                let events = store.events_compact(wt, graph_window(top, &cmp), None)?;
                 graph::explore(&events, &cmp, top, root.clone(), depth)
             };
             if let Some(g) = group {

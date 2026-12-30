@@ -1,0 +1,6 @@
+# Test fixtures (recorded agent sessions) are dated 2026-12-19. Wai ignores evidence that predates a
+# file's last commit, so repositories created by tests must have commits older than the fixtures.
+# This only affects git commands run under cargo (tests, examples); it is not used by the shipped binary.
+[env]
+GIT_COMMITTER_DATE = "2026-12-01T00:00:00Z"
+GIT_AUTHOR_DATE = "2026-12-01T00:00:00Z"

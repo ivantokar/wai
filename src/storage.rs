@@ -538,10 +538,13 @@ impl Store {
     }
 
     /// Events for inspection and graphs: only the kinds the evidence rules read, with long prompt and
-    /// statement text capped (only the first line is ever shown). Much lighter than
-    /// [`Store::events_detailed`] on long histories; ordered the same way.
-    pub fn events_compact(&self, worktree_id: &str) -> Result<Vec<EventRow>> {
-        let mut st = self.conn.prepare(
+    /// statement text capped (only the first line is ever shown), optionally limited to a time window
+    /// (Unix seconds, inclusive). Events with no usable time (for example hook captures) are always kept,
+    /// and so are the prompts of every session that has an event in the window, whatever their time, so
+    /// task context is never lost to the window. Ordered like [`Store::events_detailed`].
+    pub fn events_compact(&self, worktree_id: &str, since: Option<i64>, until: Option<i64>) -> Result<Vec<EventRow>> {
+        let secs = "CAST(strftime('%s', e.occurred_at) AS INTEGER)";
+        let sql = format!(
             "SELECT e.key, e.kind, r.stream_id, r.ordinal,
                     CASE WHEN e.kind IN ('message.user','message.agent') AND length(e.payload) > 4096
                          THEN json_set(e.payload, '$.text', substr(COALESCE(json_extract(e.payload,'$.text'),''), 1, 1000))
@@ -549,13 +552,42 @@ impl Store {
              FROM events e JOIN source_records r ON r.key=e.record_key
              WHERE r.worktree_id=?1
                AND e.kind IN ('message.user','message.agent','file.edit.requested','file.edit.completed','tool.completed','tool.requested','command.requested','command.completed')
-             ORDER BY r.stream_id, r.ordinal, e.rowid",
-        )?;
-        let rows = st.query_map([worktree_id], |r| {
+               AND (?2 IS NULL OR {secs} IS NULL OR {secs} >= ?2)
+               AND (?3 IS NULL OR {secs} IS NULL OR {secs} <= ?3)
+             ORDER BY r.stream_id, r.ordinal, e.rowid"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let map = |r: &rusqlite::Row| -> rusqlite::Result<EventRow> {
             let payload: String = r.get(4)?;
             Ok(EventRow { key: r.get(0)?, kind: r.get(1)?, stream_id: r.get(2)?, ordinal: r.get::<_, i64>(3)? as u64, payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null) })
-        })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        };
+        let mut rows: Vec<EventRow> = st.query_map(params![worktree_id, since, until], map)?.collect::<std::result::Result<_, _>>()?;
+        if since.is_some() || until.is_some() {
+            // task context: prompts of the sessions involved, whenever they were written
+            let have: std::collections::HashSet<String> = rows.iter().map(|e| e.key.clone()).collect();
+            let mut streams: Vec<String> = rows.iter().map(|e| e.stream_id.clone()).collect();
+            streams.sort();
+            streams.dedup();
+            for chunk in streams.chunks(400) {
+                let ph = (0..chunk.len()).map(|i| format!("?{}", i + 2)).collect::<Vec<_>>().join(",");
+                let mut st = self.conn.prepare(&format!(
+                    "SELECT e.key, e.kind, r.stream_id, r.ordinal,
+                            CASE WHEN length(e.payload) > 4096 THEN json_set(e.payload, '$.text', substr(COALESCE(json_extract(e.payload,'$.text'),''), 1, 1000)) ELSE e.payload END
+                     FROM events e JOIN source_records r ON r.key=e.record_key
+                     WHERE r.worktree_id=?1 AND e.kind='message.user' AND r.stream_id IN ({ph})"
+                ))?;
+                let mut ps: Vec<rusqlite::types::Value> = vec![worktree_id.to_string().into()];
+                ps.extend(chunk.iter().map(|c| rusqlite::types::Value::Text(c.clone())));
+                for e in st.query_map(rusqlite::params_from_iter(ps), map)? {
+                    let e = e?;
+                    if !have.contains(&e.key) {
+                        rows.push(e);
+                    }
+                }
+            }
+            rows.sort_by(|a, b| (&a.stream_id, a.ordinal).cmp(&(&b.stream_id, b.ordinal)));
+        }
+        Ok(rows)
     }
 
     /// Events for the session overview: display events in full, every other event as its key only
